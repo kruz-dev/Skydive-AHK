@@ -1,0 +1,22 @@
+# Local configuration and credentials
+settings.ini
+*.env
+.env*
+secrets.*
+credentials.*
+
+# Runtime/debug data
+api_debug.log
+*.log
+*.tmp
+*.lock
+
+# Local browser/session data
+EdgeProfile/
+SkydiveAHK/
+
+# Windows/editor noise
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
