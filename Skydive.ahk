@@ -190,7 +190,7 @@ Menu, Tray, Add, Open Command Pill (Ctrl+Space), Menu_ToggleCmd
 Menu, Tray, Add, Show/Hide AI Mode Browser (Ctrl+Alt+B), Menu_ToggleBrowser
 Menu, Tray, Add, Set API Key..., Menu_SetApiKey
 Menu, Tray, Add, Stop Current Task (F12), Menu_Stop, P100   ; outrank UI_Tick (priority 1), or AHK drops the click
-Menu, Tray, Add, Reset Session (clear chat history), Menu_ResetSession
+Menu, Tray, Add, Reset Session (clear chat history), Menu_ResetSession, P100   ; or UI_Tick drops the click
 Menu, Tray, Add
 Menu, Tray, Add, Exit, Menu_Exit, P100   ; outrank UI_Tick (priority 1), or AHK drops the click
 
@@ -401,6 +401,8 @@ Instance_Check:
 return
 
 Menu_ResetSession:
+    if (g_Running)
+        Agent_Stop("Stopped", true)
     g_ChatHistory := []
     g_RulesSent := false
     g_MsgSinceRules := 0
@@ -421,7 +423,7 @@ Menu_ResetSession:
         else
             g_SessionReady := false
     }
-    UI_ShowToast("Session reset", 2000, "idle")
+    UI_ShowToast((g_WebViewMode && !g_SessionReady) ? "Could not start a new chat" : "Session reset", 2000, "idle")
 return
 
 ; ============================== HOTKEYS =====================================
@@ -3850,15 +3852,14 @@ WebView_FixRules(t) {
     return t
 }
 
-; Clicks "New chat" (in the "Context window full" notice or the sidebar), then waits for the empty input box.
+; Opens a new chat, then waits for the empty input box.
 WebView_NewChat(wsUrl) {
     global g_RulesSent, g_MsgSinceRules
-    js := "(function(){var b=Array.prototype.slice.call(document.querySelectorAll('button,a')).filter(function(e){return /^\s*New chat\s*$/i.test(e.innerText||'')&&e.offsetParent!==null;})[0];if(!b)return 'NONE';b.click();return 'CLICKED';})()"
-    res := CDP_EvalJS(wsUrl, js, 3000)
-    if (res != "CLICKED")
-        return false
+    global AI_URL
+    ; load the home page (always a new chat): the "New chat" button is missing when the sidebar is collapsed
+    CDP_SendRaw(wsUrl, "{""id"":1,""method"":""Page.navigate"",""params"":{""url"":" . Jxon_Dump(AI_URL) . "}}", 5000)
     g_RulesSent := false, g_MsgSinceRules := 0   ; the new chat has no rules yet
-    Sleep, 800
+    Sleep, 1500   ; let the old page unload first
     if (!WebView_WaitReady())
         return false
     WebView_ClearComposer(WebView_GetDebugTargetUrl())
