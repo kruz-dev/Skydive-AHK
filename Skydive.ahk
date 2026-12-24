@@ -607,7 +607,7 @@ UI_RenderOrb() {
     sx += sv * fdt
     iPh += fdt * 6.2831853 / 3.5   ; 3.5s idle cycle
     sw += fdt * (0.5 + 2.6 * (wTh + wAct) + 5.0 * vl)   ; internal swirl
-    idle := Max(0, 1 - wTh - wAct)   ; busy states share one motion
+    idle := (g_VoiceOn && !g_Running) ? 0 : Max(0, 1 - wTh - wAct)   ; busy states share one motion
     cx := s / 2.0, cy := s / 2.0   ; no vertical bob; breathing and swirl only
     R := 37.0 * sx * (1 + 0.02 * Sin(iPh) * idle) * (1 + 0.05 * hv) * (1 - 0.08 * pr)   ; breathing only in idle; hover grows 5%, press shrinks 8%
 
@@ -639,7 +639,7 @@ UI_RenderOrb() {
     DllCall("gdiplus\GdipAddPathPolygon", "Ptr", path, "Ptr", &pts, "Int", n)
     DllCall("gdiplus\GdipCreatePathGradientFromPath", "Ptr", path, "Ptr*", br)
     VarSetCapacity(col, 20, 0), VarSetCapacity(pos, 20, 0)
-    cols := [0xE6C8EAFF, 0xFFD8F5FF, 0xFFA6E4FC, 0xFF6DCAF9, 0xFF55A8F4]
+    cols := [0xE6C8EAFF, 0xFFD8F5FF, 0xFFA6E4FC, 0xFF67C4F8, 0xFF4C9EF2]
     for i, p in [0.0, 0.08, 0.2, 0.46, 1.0] {
         NumPut(cols[i], col, (i - 1) * 4, "UInt")
         NumPut(p, pos, (i - 1) * 4, "Float")
@@ -651,7 +651,7 @@ UI_RenderOrb() {
     ; drifting light pockets, clipped to the cloud; orbit tightens while thinking
     DllCall("gdiplus\GdipSetClipPath", "Ptr", pG, "Ptr", path, "Int", 1)
     ; pale left, cyan top-right, violet-blue bottom
-    for i, c in [[0x90D8F8FF, -0.48, -0.12, 0.52], [0xD062DCF8, 0.18, -0.34, 0.74], [0xB03E72E6, 0.06, 0.34, 0.66]] {
+    for i, c in [[0x90D8F8FF, -0.48, -0.12, 0.52], [0xD062DCF8, 0.18, -0.34, 0.74], [0xC03A64E2, 0.06, 0.34, 0.66]] {
         a := sw * (1 + 0.23 * i) + i * 2.1
         d := R * (0.04 + 0.1 * wTh + 0.22 * vl), br2 := R * c[4] * (1 + 0.06 * Sin(sw * 1.7 + i) + 0.65 * vl)
         bx := cx + c[2] * R * (1 - 0.4 * wTh) + d * Cos(a), by := cy + c[3] * R * (1 - 0.4 * wTh) + d * Sin(a)
@@ -665,6 +665,21 @@ UI_RenderOrb() {
         Gdip_DeleteBrush(bb)
         DllCall("gdiplus\GdipDeletePath", "Ptr", blob)
     }
+    ; listening shimmer: soft glints drift inside the glass, brighter with the voice
+    if (g_VoiceOn && !g_Running) {
+        Loop, 3 {
+            n := A_Index
+            ph := sw * (1.3 + 0.4 * n) + n * 2.1
+            sx := cx + R * 0.48 * Cos(ph), sy := cy + R * 0.42 * Sin(ph * 0.8 + n)
+            a2 := Round((7 + 26 * vl) * (0.65 + 0.35 * Sin(ph * 2.7)))
+            br := Gdip_BrushCreateSolid((a2 << 24) | 0xFFFFFF)
+            Loop, 5 {
+                gr := R * (0.34 - 0.052 * A_Index)
+                Gdip_FillEllipse(pG, br, sx - gr, sy - gr, gr * 2, gr * 2)
+            }
+            Gdip_DeleteBrush(br)
+        }
+    }
     ; glass rim: soft stacked strokes (clipped to the cloud), bright crest, thin blue edge
     Loop, 12 {
         k2 := A_Index - 1
@@ -672,6 +687,31 @@ UI_RenderOrb() {
         pn := Gdip_CreatePen(c, k2 < 10 ? 12 - k2 * 0.9 : (k2 = 10 ? 3 : 1.1))
         DllCall("gdiplus\GdipDrawPath", "Ptr", pG, "Ptr", pn, "Ptr", path)
         Gdip_DeletePen(pn)
+    }
+    ; richer blue-violet pool below the pointer
+    Orb_Soft(pG, cx + 0.04 * R, cy + 0.42 * R, 0.46 * R, 0x4A4EDC, 0.55)
+    ; inner edge of the glass: the outline repeated at 83% size
+    DllCall("gdiplus\GdipTranslateWorldTransform", "Ptr", pG, "Float", cx * 0.17, "Float", cy * 0.17, "Int", 0)
+    DllCall("gdiplus\GdipScaleWorldTransform", "Ptr", pG, "Float", 0.83, "Float", 0.83, "Int", 0)
+    pn := Gdip_CreatePen(0x2EFFFFFF, 2.2)
+    DllCall("gdiplus\GdipDrawPath", "Ptr", pG, "Ptr", pn, "Ptr", path)
+    Gdip_DeletePen(pn)
+    DllCall("gdiplus\GdipResetWorldTransform", "Ptr", pG)
+    ; puff creases (soft blue shade) and uneven rim light (brightest lower-left, fixed on screen)
+    Loop, 6 {
+        an := turn + (A_Index - 1) * 1.0471976
+        cr := an + 0.5235988
+        Orb_Soft(pG, cx + 0.82 * R * Cos(cr), cy + 0.82 * R * Sin(cr), 0.22 * R, 0x4A98E8, 0.24)
+        li := 0.55 + 0.45 * Cos(an - 2.4)
+        Loop, 5 {
+            da := an + (A_Index - 3) * 0.1
+            Orb_Soft(pG, cx + 0.95 * R * Cos(da), cy + 0.95 * R * Sin(da), 0.11 * R, 0xFFFFFF, 0.1 + 0.32 * li)
+        }
+        Loop, 17 {   ; sharp glossy streak that follows each puff's edge
+            j := A_Index - 9, d := j * 0.055, da := an + d
+            q := 0.955 * R * (0.5 * Cos(d) + Sqrt(0.25 - 0.25 * Sin(d) ** 2))
+            Orb_Soft(pG, cx + q * Cos(da), cy + q * Sin(da), 0.055 * R, 0xFFFFFF, (0.3 + 0.65 * li) * (1 - Abs(j) / 9))
+        }
     }
     DllCall("gdiplus\GdipResetClip", "Ptr", pG)
     DllCall("gdiplus\GdipDeletePath", "Ptr", path)
@@ -687,7 +727,7 @@ UI_RenderOrb() {
     }
     Gdip_GraphicsClear(ptrG, 0x00000000)
     gx := cx, gy := cy
-    g := R * (1 + 0.14 * vl)
+    g := R
     VarSetCapacity(tri, 32, 0)
     for i, v in [-0.21, -0.21, 0.23, -0.05, 0.01, 0.02, -0.06, 0.26]   ; corner, tip, notch, tail
         NumPut((Mod(i, 2) ? gx : gy) + v * g, tri, (i - 1) * 4, "Float")
@@ -711,6 +751,16 @@ UI_RenderOrb() {
 
     UpdateLayeredWindow(hOrb, g_OrbHdc, g_OrbX, g_OrbY, s, s)
     inRender := false
+}
+
+; round soft spot: stacked discs approximate a linear falloff
+Orb_Soft(pG, x, y, rad, rgb, alpha) {
+    br := Gdip_BrushCreateSolid((Round(alpha * 51) << 24) | rgb)
+    Loop, 5 {
+        r := rad * A_Index / 5
+        Gdip_FillEllipse(pG, br, x - r, y - r, r * 2, r * 2)
+    }
+    Gdip_DeleteBrush(br)
 }
 
 UI_RenderOrbOld() {
@@ -4750,10 +4800,10 @@ WebView_Send(wsUrl, q) {
         . "var stop=document.querySelector('button[data-testid=\""stop-button\""],button[aria-label*=\""Stop generating\""],button[aria-label*=\""Stop streaming\""]');"
         . "if(stop){stop.click();return 'BUSY';}"
         . "var ta=el.tagName==='TEXTAREA';"
-        . "var norm=function(t){return (t||'').replace(/[\s\u200B-\u200D\uFEFF]+/g,'');};"
+        . "var norm=function(t){return (t||'').replace(/[\s\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]+/g,'');};"
         . "var get=function(){return ta?el.value:el.innerText;};"
         . "if(norm(get())===norm(q)){"
-        . "var b=document.querySelector('button[data-testid=\""send-button\""]')||document.querySelector('button[aria-label*=\""Send\""]');"
+        . "var b=document.querySelector('button[data-testid=\""send-button\""]')||document.querySelector('#composer-submit-button')||document.querySelector('button[aria-label*=\""Send\""]')||(el.closest('form')&&el.closest('form').querySelector('button[type=submit]'));"
         . "if(!b||b.disabled||b.getAttribute('aria-disabled')==='true')return 'WAIT';"
         . "var p=document.querySelectorAll('[data-response-body]');window.__skPrev=p.length?p[p.length-1].getAttribute('data-response-body'):'';"
         . "window.__skSent=id;b.click();return 'SENT';}"
@@ -7548,7 +7598,7 @@ Settings_Load() {
     Settings_Defaults()
     if (!FileExist(g_SetFile))
         return
-    IniRead, v, %g_SetFile%, Settings, Mode, API
+    IniRead, v, %g_SetFile%, Settings, Mode, Web
     g_WebViewMode := (v = "Web")
     IniRead, v, %g_SetFile%, Settings, Model, %API_MODEL%
     API_MODEL := v, API_VISION_MODEL := v
