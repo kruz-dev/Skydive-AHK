@@ -69,6 +69,7 @@ global g_WebViewMode := true
 global g_Paused := false, g_Partial := false, g_Queue := [], g_Buf := "", g_Hook := "", g_AgentBusy := false, g_Goal := "", g_KeyTick := 0, g_Hold := false, g_PartialInFlight := false
 global g_VoiceOn := false, g_VoiceLevel := 0.0, hVoice := 0
 global g_CaretOn := true
+global g_EditBatchPaint := false
 global g_SelAll := false, g_Undo := "", g_SentGoal := "", g_SentLen := 0
 global g_Ghost := "", g_GhostT := 0, g_GhostW := 0
 global g_Loading := true, g_ScrCache := "", g_UserSwitchTick := 0, g_SentTick := 0
@@ -276,8 +277,12 @@ EditSel_Hook(h) {
 }
 
 EditSel_Proc(hwnd, msg, wParam, lParam) {
-    global g_EditOldProc, g_CaretOn
+    global g_EditOldProc, g_CaretOn, g_EditBatchPaint
     if (msg = 0x000F) {   ; WM_PAINT: we draw text, selection and caret ourselves
+        if (g_EditBatchPaint) {
+            DllCall("ValidateRect", "Ptr", hwnd, "Ptr", 0)
+            return 0
+        }
         EditSel_Draw(hwnd)
         return 0
     }
@@ -301,7 +306,8 @@ EditSel_Proc(hwnd, msg, wParam, lParam) {
         || msg = 0x0100 || msg = 0x0201 || msg = 0x0202 || msg = 0x0203 || (msg = 0x0200 && (wParam & 1))
         || msg = 0x0113 || msg = 0x0115 || msg = 0x020A) {
         DllCall("InvalidateRect", "Ptr", hwnd, "Ptr", 0, "Int", 0)
-        DllCall("UpdateWindow", "Ptr", hwnd)
+        if (!g_EditBatchPaint)
+            DllCall("UpdateWindow", "Ptr", hwnd)
     }
     ; drop the native caret, whichever message (re)created it: we draw the only one
     if (DllCall("GetFocus", "Ptr") = hwnd)
@@ -393,7 +399,7 @@ UI_InitCmdBar() {
     UI_CmdLayout(136, 42, false)
     EditSel_Hook(hCmdEdit)   ; dark selection highlight
     UI_ExcludeFromCapture(hCmdBg)
-    UI_ExcludeFromCapture(hCmd)
+    SetTimer, UI_SyncPillCapture, 100
     Settings_Load()
 }
 
@@ -2624,7 +2630,7 @@ Cmd_Refocus() {
     global hCmd, g_CmdWasActive, g_CmdLostSince
     WinActivate, ahk_id %hCmd%
     GuiControl, Cmd:Focus, CmdInput
-    g_CmdWasActive := true, g_CmdLostSince := 0
+    g_CmdWasActive := !!WinActive("ahk_id " . hCmd), g_CmdLostSince := 0   ; never auto-close if focus was not regained
 }
 
 UI_CmdFocusCheck() {
@@ -2729,6 +2735,7 @@ UI_CmdResize() {
     newH := 42 + (lines - 1) * 19
     if (newH != g_CmdH)
         UI_CmdLayout(g_CmdW, newH, g_CmdOpen || g_CmdAlpha > 0)
+    SendMessage, 0x00B6, 0, 100000,, ahk_id %hCmdEdit%   ; EM_LINESCROLL to the bottom before following the caret
     SendMessage, 0x00B7, 0, 0,, ahk_id %hCmdEdit%
 }
 
@@ -3657,6 +3664,7 @@ UIA_RoleName(ctrlType) {
 ; ============================================================================
 
 Vision_CaptureTargetJpegB64(hwnd, cropArr := "") {
+    UI_SyncPillCapture()
     global g_UIA_Map, g_Abort, g_VisStatic, g_SetLive, g_SetFrames, g_SetFps, g_SetCapPx
     n := g_SetLive ? g_SetFrames : 1
     if (IsObject(cropArr) && cropArr.Length() = 4) {
@@ -4926,8 +4934,7 @@ WebView_WaitUploadDone(wsUrl, maxMs) {
     }
 }
 
-; Puts q in the composer and clicks Send exactly once. Every call of this JS is safe to repeat:
-; the page remembers the message id it already sent, and Send is clicked only when the box holds exactly q.
+; Puts q in the composer and submits exactly once. Repeated JS calls verify submission before succeeding.
 WebView_Send(wsUrl, q) {
     global g_Abort
     static seq := 0
@@ -4937,15 +4944,23 @@ WebView_Send(wsUrl, q) {
         . "var el=document.querySelector('#prompt-textarea')||document.querySelector('div[contenteditable=\""true\""]')||document.querySelector('textarea');"
         . "if(!el)return 'NO_BOX';"
         . "var stop=document.querySelector('button[data-testid=\""stop-button\""],button[aria-label*=\""Stop generating\""],button[aria-label*=\""Stop streaming\""]');"
-        . "if(stop){stop.click();return 'BUSY';}"
         . "var ta=el.tagName==='TEXTAREA';"
         . "var norm=function(t){return (t||'').replace(/[\s\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]+/g,'');};"
         . "var get=function(){return ta?el.value:el.innerText;};"
+        . "var submit=function(){var f=el.closest('form');if(f&&f.requestSubmit)f.requestSubmit();else{el.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true,cancelable:true}));el.dispatchEvent(new KeyboardEvent('keyup',{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true}));}};"
+        . "if(window.__skPending===id){"
+        . "var p=document.querySelectorAll('[data-response-body]'),changed=p.length>(window.__skBeforeCount||0)||(p.length&&p[p.length-1].getAttribute('data-response-body')!==window.__skPrev);"
+        . "if(norm(get())!==norm(q)||stop||changed){window.__skSent=id;return 'SENT';}"
+        . "if(Date.now()-window.__skPendingAt<1200)return 'WAIT';"
+        . "if(window.__skFallback!==id){window.__skFallback=id;window.__skPendingAt=Date.now();submit();return 'WAIT';}"
+        . "if(Date.now()-window.__skPendingAt>3000)return 'FAILED';return 'WAIT';}"
+        . "if(stop){stop.click();return 'BUSY';}"
         . "if(norm(get())===norm(q)){"
         . "var b=document.querySelector('button[data-testid=\""send-button\""]')||document.querySelector('#composer-submit-button')||document.querySelector('button[aria-label*=\""Send\""]')||(el.closest('form')&&el.closest('form').querySelector('button[type=submit]'));"
-        . "if(!b||b.disabled||b.getAttribute('aria-disabled')==='true')return 'WAIT';"
         . "var p=document.querySelectorAll('[data-response-body]');window.__skPrev=p.length?p[p.length-1].getAttribute('data-response-body'):'';"
-        . "window.__skSent=id;b.click();return 'SENT';}"
+        . "window.__skBeforeCount=p.length;window.__skPending=id;window.__skPendingAt=Date.now();"
+        . "if(b&&!b.disabled&&b.getAttribute('aria-disabled')!=='true')b.click();"
+        . "else{window.__skFallback=id;submit();}return 'WAIT';}"
         . "if(window.__skTry!==id){window.__skTry=id;window.__skN=0;}window.__skN++;"
         . "el.focus();"
         . "var clear=function(){if(ta){Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el),'value').set.call(el,'');el.dispatchEvent(new Event('input',{bubbles:true}));}"
@@ -4970,6 +4985,8 @@ WebView_Send(wsUrl, q) {
         r := CDP_EvalJS(wsUrl, js, 5000)
         if (r = "SENT")
             return true
+        if (r = "FAILED")
+            break
         if (A_TickCount - t0 > 20000)
             break
         Loop, 5 {
@@ -7121,18 +7138,21 @@ Chat_Pause(pause) {
 }
 
 Chat_Show() {
-    global g_Buf, hCmdEdit, g_SelAll
+    global g_Buf, hCmdEdit, g_SelAll, g_EditBatchPaint
+    g_EditBatchPaint := true
+    DllCall("SendMessageW", "Ptr", hCmdEdit, "UInt", 0x000B, "Ptr", 0, "Ptr", 0)   ; WM_SETREDRAW: batch the edit control's paints
     GuiControl, Cmd:, CmdInput, %g_Buf%
     pos := DllCall("GetWindowTextLengthW", "Ptr", hCmdEdit)
     global g_CaretOn := true
     ; EM_SETSEL: put the caret at the end (or select all) after the text swap
     DllCall("SendMessage", "Ptr", hCmdEdit, "UInt", 0x00B1, "Ptr", g_SelAll ? 0 : pos, "Ptr", g_SelAll ? -1 : pos)
-    ; EM_SCROLLCARET: make the control scroll so the caret is actually visible.
-    ; Without this the caret can stay parked off-screen / in place as text grows.
-    DllCall("SendMessage", "Ptr", hCmdEdit, "UInt", 0x00B7, "Ptr", 0, "Ptr", 0)
     UI_CmdResize()
     Cmd_Wipe()
     Chat_Redraw()
+    DllCall("SendMessageW", "Ptr", hCmdEdit, "UInt", 0x000B, "Ptr", 1, "Ptr", 0)
+    g_EditBatchPaint := false
+    DllCall("InvalidateRect", "Ptr", hCmdEdit, "Ptr", 0, "Int", 0)
+    DllCall("UpdateWindow", "Ptr", hCmdEdit)
 }
 
 ; erase and repaint the whole text window and its field (no stale carets)
@@ -7151,7 +7171,7 @@ Chat_ShowCoalesced() {
     if (g_ShowPending)
         return   ; repaint already queued: re-arming would postpone it for as long as typing continues
     g_ShowPending := true
-    SetTimer, Chat_ShowFlush, -25, 0   ; normal priority: a lower one is starved by the orb animation
+    SetTimer, Chat_ShowFlush, -25, 2   ; outrank the orb animation so scrolling stays caught up with typing
 }
 
 Chat_ShowFlush:
@@ -8406,4 +8426,16 @@ WebView_OverClose() {
     hit := 0
     DllCall("SendMessageTimeout", "Ptr", EDGE_HWND, "UInt", 0x84, "Ptr", 0, "Ptr", lp, "UInt", 2, "UInt", 100, "Ptr*", hit)
     return hit = 20   ; HTCLOSE
+}
+
+; Pill text is hidden from capture only while a task runs; user screenshots see it otherwise.
+UI_SyncPillCapture() {
+    global hCmd, g_Running
+    static last := 0
+    want := g_Running ? 0x11 : 0
+    if (!hCmd || want = last)
+        return
+    last := want
+    DllCall("SetWindowDisplayAffinity", "Ptr", hCmd, "UInt", want)
+    DllCall("dwmapi\DwmFlush")
 }
