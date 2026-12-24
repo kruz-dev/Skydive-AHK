@@ -16,7 +16,7 @@
 ;     screen) and RSV (vision)
 ;   - Vision: optional approximate live stream (up to 5 frames, 1-10 FPS),
 ;     200-1000px capture width, coordinate grid and element badges
-;   - inv_click / inv_dclick / inv_rclick / inv_hover: fuzzy-match a target from
+;   - click / dclick / rclick / hover 'label': match a target by its label from
 ;     a fresh scan at run time
 ;   - Actions: click, drag, scroll, type, keys, hold, mouse look, open, focus,
 ;     clipboard, hidden PowerShell
@@ -72,6 +72,7 @@ global g_CaretOn := true
 global g_SelAll := false, g_Undo := "", g_SentGoal := "", g_SentLen := 0
 global g_Ghost := "", g_GhostT := 0, g_GhostW := 0
 global g_Loading := true, g_ScrCache := "", g_UserSwitchTick := 0, g_SentTick := 0
+global g_LoadedTick := 0
 global FAST_MODE := false   ; true = fewest round trips and shortest replies (both API and webview paths)
 global g_ChatHistory := []
 global EDGE_HWND          := 0
@@ -123,6 +124,7 @@ global g_UIA_Map          := {}
 global g_CursorX          := 0
 global g_CursorY          := 0
 global g_CursorVisible    := false
+global g_CursorAlpha      := 255
 global g_RealCursorHidden := false
 global g_ExpMouseX := 0, g_ExpMouseY := 0, g_DragBusy := false
 global g_SysCursorSwapped := false, g_BlankCursor := 0
@@ -157,7 +159,7 @@ global hCmd               := 0
 global hCmdEdit           := 0
 global hCursor            := 0
 global hRipple            := 0
-global g_MoveOmega := 34   ; cursor spring speed (raised for inv_ actions)
+global g_MoveOmega := 34   ; cursor spring speed (raised for click 'label')
 global g_CursorStretch := 0, g_CursorDirX := 1.0, g_CursorDirY := 0.0, g_CursorClickTick := 0
 global g_RippleX := 0, g_RippleY := 0, g_RippleStart := 0, g_RippleDouble := false
 
@@ -656,11 +658,27 @@ UI_RenderOrb() {
         NumPut(p, pos, (i - 1) * 4, "Float")
     }
     DllCall("gdiplus\GdipSetPathGradientPresetBlend", "Ptr", br, "Ptr", &col, "Ptr", &pos, "Int", 5)
+    ; Clip paths have hard (jagged) edges. So paint the cloud slightly oversized on an offscreen layer,
+    ; then stamp it onto the orb through one anti-aliased FillPath of the true outline.
+    static layer := 0, layerG := 0
+    if (!layer) {
+        DllCall("gdiplus\GdipCreateBitmapFromScan0", "Int", s, "Int", s, "Int", 0, "Int", 0xE200B, "Ptr", 0, "Ptr*", layer)
+        DllCall("gdiplus\GdipGetImageGraphicsContext", "Ptr", layer, "Ptr*", layerG)
+        Gdip_SetSmoothingMode(layerG, 4)
+    }
+    finalG := pG, pG := layerG
+    Gdip_GraphicsClear(pG, 0x00000000)
+    DllCall("gdiplus\GdipTranslateWorldTransform", "Ptr", pG, "Float", -cx * 0.06, "Float", -cy * 0.06, "Int", 0)
+    DllCall("gdiplus\GdipScaleWorldTransform", "Ptr", pG, "Float", 1.06, "Float", 1.06, "Int", 0)
+    under := Gdip_BrushCreateSolid(0xFF4C9EF2)   ; the gradient's edge colour
+    DllCall("gdiplus\GdipFillPath", "Ptr", pG, "Ptr", under, "Ptr", path)
+    Gdip_DeleteBrush(under)
+    DllCall("gdiplus\GdipSetClipPath", "Ptr", pG, "Ptr", path, "Int", 0)   ; oversized clip
+    DllCall("gdiplus\GdipResetWorldTransform", "Ptr", pG)
     DllCall("gdiplus\GdipFillPath", "Ptr", pG, "Ptr", br, "Ptr", path)
     Gdip_DeleteBrush(br)
 
     ; drifting light pockets, clipped to the cloud; orbit tightens while thinking
-    DllCall("gdiplus\GdipSetClipPath", "Ptr", pG, "Ptr", path, "Int", 1)
     ; pale left, cyan top-right, violet-blue bottom
     for i, c in [[0x90D8F8FF, -0.48, -0.12, 0.52], [0xD062DCF8, 0.18, -0.34, 0.74], [0xC03A64E2, 0.06, 0.34, 0.66]] {
         a := sw * (1 + 0.23 * i) + i * 2.1
@@ -725,6 +743,10 @@ UI_RenderOrb() {
         }
     }
     DllCall("gdiplus\GdipResetClip", "Ptr", pG)
+    pG := finalG, tex := 0
+    DllCall("gdiplus\GdipCreateTexture", "Ptr", layer, "Int", 4, "Ptr*", tex)   ; 4 = clamp
+    DllCall("gdiplus\GdipFillPath", "Ptr", pG, "Ptr", tex, "Ptr", path)
+    Gdip_DeleteBrush(tex)
     DllCall("gdiplus\GdipDeletePath", "Ptr", path)
 
     ; rounded navy pointer (composited as a single layer so stroke + fill never overlap when ghosted)
@@ -2074,6 +2096,7 @@ UI_InitCursor() {
 }
 
 UI_RenderCursor(clickPulse := false) {
+    global g_CursorAlpha
     global hCursor, hRipple, g_CursorX, g_CursorY, g_CursorClickTick, g_CursorStretch, g_CursorDirX, g_CursorDirY
     global g_RippleX, g_RippleY, g_RippleStart, g_RippleDouble
     static hdc := 0, pGraphics := 0
@@ -2099,7 +2122,7 @@ UI_RenderCursor(clickPulse := false) {
     Gdip_GraphicsClear(pGraphics, 0x00000000)
     ; draw the rounded triangle cursor, tip anchored at (g_CursorX, g_CursorY)
     UI_DrawArrowGlyph(pGraphics, 18, 18, 0.055, 0xFF000000, 0xFFFFFFFF, 0.9, g_CursorStretch, g_CursorDirX, g_CursorDirY)
-    UpdateLayeredWindow(hCursor, hdc, Round(g_CursorX - 18), Round(g_CursorY - 18), s, s)
+    UpdateLayeredWindow(hCursor, hdc, Round(g_CursorX - 18), Round(g_CursorY - 18), s, s, g_CursorAlpha)
 }
 
 UI_RippleTick() {
@@ -2189,7 +2212,9 @@ UI_MoveCursorSmooth(targetX, targetY, durationMs := 35, doClick := true) {
         g_CursorX := Round(g_OrbX + g_OrbSize / 2)
         g_CursorY := Round(g_OrbY + g_OrbSize / 2)
         g_CursorVisible := true
+        g_CursorAlpha := 255
         Gui, Cursor:Show, x%g_CursorX% y%g_CursorY% w64 h64 NA
+        DllCall("SetWindowPos", "Ptr", hCursor, "Ptr", -1, "Int", 0, "Int", 0, "Int", 0, "Int", 0, "UInt", 0x0013)   ; back above the orb
     }
     ; swap the real pointer for a blank one while the virtual cursor is shown
     if (!g_SysCursorSwapped) {
@@ -2297,32 +2322,49 @@ UI_HideCursor() {
     g_RealCursorHidden := false
     g_CursorFree := false
     g_MouseWatchLastX := "", g_MouseWatchLastY := ""
-    if (g_CursorVisible && !FAST_MODE) {
-        targetX := Round(g_OrbX + g_OrbSize / 2)
-        targetY := Round(g_OrbY + g_OrbSize / 2)
-        vx := 0.0, vy := 0.0, tPrev := A_TickCount, tStart := A_TickCount
-        Loop {
-            now := A_TickCount
-            dt := Min(0.033, (now - tPrev) / 1000.0), tPrev := now
-            if (dt <= 0)
-                dt := 0.004
-            Spring_Step(g_CursorX, vx, targetX, dt, 38)
-            Spring_Step(g_CursorY, vy, targetY, dt, 38)
-            speed := Sqrt(vx * vx + vy * vy)
-            g_CursorStretch := Min(0.50, speed / 4500.0)
-            if (speed > 40)
-                g_CursorDirX := vx / speed, g_CursorDirY := vy / speed
-            UI_RenderCursor(false)
-            UI_PumpTick()
-            if ((Abs(g_CursorX - targetX) < 2.0 && Abs(g_CursorY - targetY) < 2.0) || now - tStart > 280)
-                break
-            Sleep, 4
-        }
-    }
+    if (g_CursorVisible)
+        Cursor_Retreat()
     g_CursorStretch := 0
     g_CursorVisible := false
     Gui, Cursor:Hide
+    g_CursorAlpha := 255
     UI_RenderOrb()
+}
+
+; Return glide: the cursor swings in from below, slides OVER the orb and hands off to the orb's own arrow.
+Cursor_Retreat() {
+    global hCursor, hOrb, g_CursorX, g_CursorY, g_CursorVisible, g_CursorAlpha, g_CursorStretch, g_CursorDirX, g_CursorDirY, g_OrbX, g_OrbY, g_OrbSize, FAST_MODE
+    ; orb first, then the cursor above it (NOSIZE|NOMOVE|NOACTIVATE, topmost)
+    DllCall("SetWindowPos", "Ptr", hOrb, "Ptr", -1, "Int", 0, "Int", 0, "Int", 0, "Int", 0, "UInt", 0x0013)
+    DllCall("SetWindowPos", "Ptr", hCursor, "Ptr", -1, "Int", 0, "Int", 0, "Int", 0, "Int", 0, "UInt", 0x0013)
+    x0 := g_CursorX, y0 := g_CursorY, lastX := x0, lastY := y0
+    dist := Sqrt((g_OrbX + g_OrbSize / 2 - x0) ** 2 + (g_OrbY + g_OrbSize / 2 - y0) ** 2)
+    dur := FAST_MODE ? 220 : Max(320, Min(560, 280 + dist * 0.2))
+    bend := Min(g_OrbSize * 1.3, dist * 0.45)
+    tStart := A_TickCount
+    Loop {
+        p := Min(1.0, (A_TickCount - tStart) / dur)
+        e := p < 0.5 ? 4 * p ** 3 : 1 - (2 - 2 * p) ** 3 / 2   ; ease in-out
+        tx := g_OrbX + g_OrbSize / 2 - 8, ty := g_OrbY + g_OrbSize / 2 - 8   ; tip of the orb's own arrow
+        g_CursorX := (1 - e) ** 2 * x0 + 2 * (1 - e) * e * tx + e * e * tx
+        g_CursorY := (1 - e) ** 2 * y0 + 2 * (1 - e) * e * (ty + bend) + e * e * ty
+        dx := g_CursorX - lastX, dy := g_CursorY - lastY, step := Sqrt(dx * dx + dy * dy)
+        lastX := g_CursorX, lastY := g_CursorY
+        g_CursorStretch := Min(0.40, step / 60.0)
+        if (step > 0.5)
+            g_CursorDirX := dx / step, g_CursorDirY := dy / step
+        left := Sqrt((tx - g_CursorX) ** 2 + (ty - g_CursorY) ** 2)
+        g_CursorAlpha := Round(255 * Min(1.0, left / (g_OrbSize * 0.35)))
+        if (p > 0.5 && left < g_OrbSize * 0.45)
+            g_CursorVisible := false   ; it is over the orb: cross-fade into the orb's arrow
+        UI_RenderCursor(false)
+        UI_RenderOrb()
+        UI_PumpTick()
+        DllCall("SetWindowPos", "Ptr", hCursor, "Ptr", -1, "Int", 0, "Int", 0, "Int", 0, "Int", 0, "UInt", 0x0013)   ; the tick may raise the orb
+        if (p >= 1)
+            break
+        Sleep, 8
+    }
 }
 
 
@@ -2565,6 +2607,13 @@ UI_HideCmdBar(restoreFocus := false) {
 }
 
 ; Click-away closes the bar (fade out), keeping its text. 150ms debounce; ignores our own windows and the browser.
+Cmd_Refocus() {
+    global hCmd, g_CmdWasActive, g_CmdLostSince
+    WinActivate, ahk_id %hCmd%
+    GuiControl, Cmd:Focus, CmdInput
+    g_CmdWasActive := true, g_CmdLostSince := 0
+}
+
 UI_CmdFocusCheck() {
     global g_CmdOpen, hCmd, hCmdBg, hOrb, hToast, EDGE_HWND
     global g_CmdWasActive, g_CmdShownTick, g_CmdLostSince, g_OrbPress, g_OrbHover
@@ -2575,6 +2624,15 @@ UI_CmdFocusCheck() {
     if (g_Loading || g_AgentBusy || A_TickCount - g_KeyTick < 3000) {
         g_CmdLostSince := 0
         return
+    }
+    ; a browser window can still pop to the front just after loading: take focus back instead of closing
+    global g_LoadedTick
+    if (g_LoadedTick && A_TickCount - g_LoadedTick < 4000 && !WinActive("ahk_id " . hCmd)) {
+        WinGet, actExe, ProcessName, A
+        if (actExe = "msedge.exe" || actExe = "chrome.exe") {
+            Cmd_Refocus()
+            return
+        }
     }
     if (WinActive("ahk_id " . hCmd)) {
         g_CmdWasActive := true
@@ -3653,7 +3711,7 @@ Vision_CaptureTargetJpegB64(hwnd, cropArr := "") {
     DllCall("gdiplus\GdipScaleWorldTransform", "Ptr", pG, "Float", TS, "Float", TS, "Int", 0)
     Vision_DrawFrame(pG, frames[n].hbm, 0, 0, dw, dh, sw, sh)
 
-    ; Real-coordinate grid: image stays compressed, but labels are REAL screen coords (xy can use them directly)
+    ; Real-coordinate grid: image stays compressed, but labels are REAL screen coords (click X Y can use them directly)
     pGridPen := Gdip_CreatePen(0x66FFEB3B, 1)
     pLblBg := Gdip_BrushCreateSolid(0xB0000000)
     pFine := Gdip_CreatePen(0x30FFEB3B, 1)
@@ -3781,8 +3839,11 @@ WebView_WarmUp:
     if (g_WebViewMode || API_KEY = "")
         g_SessionReady := WebView_StartSession()
     g_Loading := false
-    if (g_CmdOpen)
+    g_LoadedTick := A_TickCount
+    if (g_CmdOpen) {
+        Cmd_Refocus()   ; the browser may have taken focus while it opened
         Chat_Redraw()
+    }
 return
 
 ; read the target window in the background, only when its pixels changed
@@ -4425,7 +4486,7 @@ Api_RecoverToolCall(errText) {
         return ""
     cmdVal := RegExReplace(cmdVal, "i)^\s*DO:\s*", "")
     ; the function name was the command itself (click, type, ps ...): put it back in front
-    if (fname != "" && RegExMatch(fname, "i)^(inv_click|inv_dclick|inv_rclick|inv_hover|click|dclick|rclick|mclick|xy|dxy|rxy|type|key|open|sleep|focus|scroll|hscroll|ps|getclip|drag|hover|hold|look)$")
+    if (fname != "" && RegExMatch(fname, "i)^(click|dclick|rclick|mclick|xy|dxy|rxy|type|key|open|sleep|focus|scroll|hscroll|ps|getclip|drag|hover|hold|look)$")
         && !RegExMatch(cmdVal, "i)^" . fname . "(\s|$)"))
         cmdVal := fname . " " . cmdVal
     return "DO: " . StrReplace(StrReplace(cmdVal, "`r`n", "\n"), "`n", "\n")
@@ -5255,20 +5316,19 @@ Agent_Run(userGoal) {
                 . "Card rule: Cards are for answers or status only. NEVER put DO:, DONE:, or a DO chain inside a card (not even 'CARD: auto | DO: click 52'). Actions must always be on their own exact first line 'DO: cmd || cmd || ...', and only final answers or summaries go in a CARD: or DONE: line.`n"
                 . "Plain text only, no markdown or bullets. The only code block allowed is the one for bare ps. Spoken replies: under 45 words, max 280 characters.`n"
                 . "SPEED: put ALL predictable steps in ONE chain. Do not read the screen between steps you can already plan. Put RS mid-task only when the next action depends on content you cannot see yet.`n"
-                . "TARGETS: to click, double-click, right-click or hover a visible item, prefer inv_click / inv_dclick / inv_rclick / inv_hover <label> over RS. They find the item at run time, so use RS only when you cannot name the target yet. NEVER use inv_ when the target is already on-screen in Screen elements or OCR: use click/dclick/rclick/hover <id> or xy/dxy/rxy <x> <y> instead.`n"
-                . "- Prefer inv_click over click whenever the target supports it; use click only when inv_click is unavailable or unsuitable.`n"
+                . "TARGETS: for an item with a stable id in Screen elements or OCR use click/dclick/rclick/hover <id>. For one that may move or change name, or that only appears after an earlier step (scroll, open a menu), use click/dclick/rclick/hover 'label' in the SAME chain instead of RS. Use <x> <y> only when there is no id or label.`n"
                 . "VERIFY: put RS at the end ONLY when text, dialogs, files, or persistent UI state must be read back. For transient/game/media actions (piano/rhythm keys, hold, audio, animations), omit RS and after the chain runs, reply DONE: <3-7 words>. Never write DONE: in the same reply as DO:. Reply DONE: only after a fresh screen (or ps/getclip output) proves EVERY part of the goal when verification applies. Never assume success.`n"
                 . "A chain ending in RS returns the fresh screen. A ps or getclip chain without it returns only the output. RS must be the last command, and your reply stops right after it.`n"
                 . "Commands (chain with ||):`n"
                 . "click|dclick|rclick <id>  (id MUST be an exact element number from Screen elements, never a task or card number)`n"
-                . "inv_click|inv_dclick|inv_rclick|inv_hover <visible label> [@x,y]  (scans the screen at run time and fuzzy-matches; use right after open in the SAME chain instead of RS; ONLY for a target NOT on-screen (below the fold): DO: scroll down 6 || inv_click Continue (scroll into view then inv_click in the SAME chain, no RS between)`n"
-                . "xy|dxy|rxy <x> <y>  (click, double, right click at coordinates from OCR (text@x,y), for canvas or unlisted controls)`n"
+                . "click|dclick|rclick|hover '<label>' [@x,y]  (quotes required; scans the screen when the command runs. An exact label wins, otherwise a close match. @x,y picks the nearest of several; without it nothing is done when two match equally)`n"
+                . "click|dclick|rclick <x> <y>  (click, double, right click at coordinates from OCR (text@x,y), for canvas or unlisted controls)`n"
                 . "type <text>  (\n for line breaks, never a real newline in the DO line)`n"
                 . "key <keys>  (use literal key names and combinations: CTRL+TAB, CTRL+SHIFT+TAB, ALT+F4, CTRL+SHIFT+ESC, WIN (opens Start), WIN+R, CTRL+ALT+DELETE, SHIFT+DELETE, {Enter}, {Tab}, {Right}; never use AHK modifiers ^, !, or #)`n"
                 . "scroll up|down [ticks] [at x,y], hscroll left|right [ticks] [at x,y]  (at x,y = the pane to scroll; default: current cursor)`n"
                 . "open <app_or_url>, focus <window title>, sleep <ms>`n"
                 . "drag <from> <to>, hover <id|x,y>, mclick <id|x,y>  (drag points are ids or x,y)`n"
-                . "look <dx> <dy>  (relative mouse turn in 3D games), hold <key> <ms>  (always use for game movement), hold <key1>+<key2> <ms>  (presses several keys at once, e.g. hold w+shift 400 or hold w+d 300)`nIn a 3D game: move the camera only with look (never click, drag or xy: a click outside the game window steals focus and the camera does not move).`n"
+                . "look <dx> <dy>  (relative mouse turn in 3D games), hold <key> <ms>  (always use for game movement), hold <key1>+<key2> <ms>  (presses several keys at once, e.g. hold w+shift 400 or hold w+d 300)`nIn a 3D game: move the camera only with look (never click or drag: a click outside the game window steals focus and the camera does not move).`n"
                 . "getclip  (reads clipboard). For exact full text of a document, editor, code file or long page use: key CTRL+A || sleep 80 || key CTRL+C || sleep 120 || getclip`n"
                 . "ps <one-liner>  (bare, not quoted, hidden, 30s max, output returns to you). ps ALONE runs the ONE fenced code block in your reply: use it for long or multi-line code and writing files (@' ... '@ here-strings). Use the Folder path line as default folder, find unknown paths with ps.`n"
                 . "WAIT  (last resort: use 'DO: WAIT' only when no useful safe step can be taken at all. The user types in parts while you work.)`n"
@@ -5278,13 +5338,13 @@ Agent_Run(userGoal) {
                 . "go to youtube and search for (still typing) -> DO: open https://youtube.com || WAIT`n"
                 . "Lines starting 'User (new):' arrived mid-task: the newest wins. If they ask a question, answer briefly AND still give a DO line (next step or WAIT).`n"
                 . "RS  (waits, then sends new screen text)`n"
-                . ((!g_WebViewMode && API_KEY != "") ? "RSV  (last command: sends you a short live view as one image of one or more frames. Big top frame marked CURRENT is the screen now; any small frames below are the past, numbered from OLDEST, left to right, top to bottom. Compare them to see motion and whether your actions worked. With no motion you get only the CURRENT frame. Take xy ONLY from the CURRENT frame's yellow grid (REAL screen coordinates). REQUIRED before DONE: for anything visual. You do not remember earlier screenshots, so their coordinates are stale: take a new one first.)`n" : "")
+                . ((!g_WebViewMode && API_KEY != "") ? "RSV  (last command: sends you a short live view as one image of one or more frames. Big top frame marked CURRENT is the screen now; any small frames below are the past, numbered from OLDEST, left to right, top to bottom. Compare them to see motion and whether your actions worked. With no motion you get only the CURRENT frame. Take coordinates ONLY from the CURRENT frame's yellow grid (REAL screen coordinates). REQUIRED before DONE: for anything visual. You do not remember earlier screenshots, so their coordinates are stale: take a new one first.)`n" : "")
                 . "Screen elements and OCR show only named controls and text, not shapes, colors, pictures, games or layout, so absence there is not proof. Anything about looks or visual presence (including 'do you see') needs RSV before you answer.`n"
                 . "Never click New chat or Reset unless asked.`n"
                 . "Examples:`n"
                 . "ms paint is open. draw me a box -> DO: drag 750,300 950,300 || drag 950,300 950,500 || drag 950,500 750,500 || drag 750,500 750,300 || drag 850,220 1050,220 || drag 1050,220 1050,420 || drag 1050,420 850,420 || drag 850,420 850,220 || drag 750,300 850,220 || drag 950,300 1050,220 || drag 950,500 1050,420 || drag 750,500 850,420   (the commands run first; you get a result back; only then write DONE:)`n"
-                . "ms paint is open, clear the canvas -> DO: xy <center x,y of the canvas from the screen> || key CTRL+A || key DELETE || RS   (click the canvas first so Paint has focus, then select all and delete)`n"
-                . ((!g_WebViewMode && API_KEY != "") ? "ms paint is open, draw me a square -> DO: RSV   then DO: xy <shape square button x,y from the screenshot> || drag 750,300 850,400 || RS   (the button is found in the screenshot, then one diagonal drag draws the square)`n" : "")
+                . "ms paint is open, clear the canvas -> DO: click <center x,y of the canvas from the screen> || key CTRL+A || key DELETE || RS   (click the canvas first so Paint has focus, then select all and delete)`n"
+                . ((!g_WebViewMode && API_KEY != "") ? "ms paint is open, draw me a square -> DO: RSV   then DO: click <shape square button x,y from the screenshot> || drag 750,300 850,400 || RS   (the button is found in the screenshot, then one diagonal drag draws the square)`n" : "")
                 . "search cats -> DO: click 12 || sleep 150 || type cats || key Enter || RS`n"
                 . "save a note and open it -> DO: ps || open C:\Users\me\note.txt || RS   (plus one code block: Set-Content -Path C:\Users\me\note.txt -Value 'hello')`n"
                 . "free disk space -> DO: ps Get-PSDrive C   then DONE: C: has 120 GB free`n"
@@ -5296,7 +5356,8 @@ Agent_Run(userGoal) {
                 . "turn on dark mode -> DO: open ms-settings:colors || RS   (go straight to the settings page, then click the control on the new screen)`n"
                 . "what page am i on -> DO: key CTRL+L || sleep 80 || key CTRL+C || sleep 120 || key {Esc} || getclip`n"
                 . "fill the form -> DO: click 4 || type John Smith || key {Tab} || type john@example.com || RS   (Tab moves between fields; do not submit unless asked)`n"
-                . "click Accept at the bottom of the page -> DO: scroll down 10 || inv_click Accept || RS`n"
+                . "two buttons keep swapping names, click Save -> DO: click 'Save' || RS`n"
+                . "click Accept at the bottom of the page -> DO: scroll down 10 || click 'Accept' || RS`n"
                 . "your last click changed nothing -> never repeat it: close a blocking popup with key {Esc}, scroll, or use the keyboard (key {Tab}, key Enter)`n"
                 . "move in a game -> DO: hold w 500 || hold a 500 || RSV`n"
             if (g_PsVisible)
@@ -5323,8 +5384,8 @@ Agent_Run(userGoal) {
                 ctxPart .= (fp != "" ? "Folder path: " . fp . "`n" : "")
                 ctxPart .= (g_LastDoChain != "" ? "You already executed this chain (never repeat it): " . SubStr(g_LastDoChain, 1, 400) . "`nYou asked for the result, so " . (outputOnly ? "only the output is listed below (no screen)" : "the fresh screen is listed below" . (g_PsOut != "" ? ", and PowerShell output follows it" : "")) . ". Continue with NEW commands only if the goal needs more; when the goal is finished reply DONE: <3-7 words> or end your chain without RS.`n" : "")
                 ctxPart .= (outputOnly ? "" : (screenSame ? (g_LastDoChain != "" ? "Screen UNCHANGED since your last RS: your last actions had no visible effect. Do not repeat them. Try a different approach, or reply DONE: if the goal is finished.`n" : "Screen UNCHANGED since your last RS. It is the same as before, so use what you already know.`n") : (uia.isDiff && uia.added = "" && uia.removed = 0 && uiShort = "" ? "Screen elements are unchanged since your last RS. Only the attached screenshot is new.`n" : uia.isDiff ? "Screen CHANGED since your last RS." . (uia.removed > 0 ? " Gone: " . uia.removedText . (uia.removed > 10 ? "; +" . (uia.removed - 10) . " more" : "") . "." : "") . " Only new or changed elements are listed, everything else is as before:`n" . uiShort . "`n" : "Screen elements (input boxes listed first):`n" . uiShort . "`n")))
-                ctxPart .= (cropB64 != "" && g_VisStatic ? "No motion during the last 2 seconds, so only the CURRENT screen is attached (this alone does not mean your actions failed). Its yellow grid labels are REAL screen coordinates: use 'xy <x> <y>' directly. Numbered badges are element ids.`n" : "")
-                ctxPart .= (cropB64 != "" && !g_VisStatic ? "Live view attached: big top frame = CURRENT, small frames = past (1 oldest to 4). Act on CURRENT only. Its yellow grid labels are REAL screen coordinates: read x,y off them and use 'xy <x> <y>' directly (never raw image pixel positions). Numbered badges are element ids.`n" : "")
+                ctxPart .= (cropB64 != "" && g_VisStatic ? "No motion during the last 2 seconds, so only the CURRENT screen is attached (this alone does not mean your actions failed). Its yellow grid labels are REAL screen coordinates: use 'click <x> <y>' directly. Numbered badges are element ids.`n" : "")
+                ctxPart .= (cropB64 != "" && !g_VisStatic ? "Live view attached: big top frame = CURRENT, small frames = past (1 oldest to 4). Act on CURRENT only. Its yellow grid labels are REAL screen coordinates: read x,y off them and use 'click <x> <y>' directly (never raw image pixel positions). Numbered badges are element ids.`n" : "")
                 ctxPart .= (cropB64 != "" ? "The cloud orb, dark cards and typing pill are your own UI: ignore them.`n" : "")
                 ctxPart .= (g_PsOut != "" ? "Command results:`n" . g_PsOut . "`n" : "")
             if (g_VisRetryNote != "") {
@@ -5434,8 +5495,8 @@ Agent_Run(userGoal) {
                 doneNote := ""
                 if (RegExMatch(rawJson, "i)\bDONE:[ \t]*(?:\R[ \t]*)?([^\r\n]+)", dnMatch))
                     doneNote := Trim(dnMatch1)
-                ; no memory of old screenshots: an image-based xy click with no screenshot in this task is a guess, so force a fresh look
-                if (g_VisEverUsed && !g_VisThisTask && !g_WebViewMode && API_KEY != "" && RegExMatch(doChain, "i)(^|\|\|)\s*(xy|dxy|rxy)\s") && !RegExMatch(doChain, "i)RS")) {
+                ; no memory of old screenshots: an image-based coordinate click with no screenshot in this task is a guess, so force a fresh look
+                if (g_VisEverUsed && !g_VisThisTask && !g_WebViewMode && API_KEY != "" && RegExMatch(doChain, "i)(^|\|\|)\s*((xy|dxy|rxy)\s|(click|dclick|rclick)\s+-?\d+[\s,]+-?\d)") && !RegExMatch(doChain, "i)RS")) {
                     g_VisRetryNote := "Your last chain was NOT run: you have no screenshot of the current screen (you do not remember earlier ones). Use the attached screenshot and its grid to give the coordinates again."
                     g_LastDoChain := ""
                     wantScreen := true
@@ -5482,7 +5543,7 @@ Agent_Run(userGoal) {
                         waitUser := true
                         break
                     }
-                    safe := RegExMatch(stepCmd, "i)^(open|focus|scroll|hscroll|hover|inv_hover|sleep|getclip|RS|RSV)\b")
+                    safe := RegExMatch(stepCmd, "i)^(open|focus|scroll|hscroll|hover|sleep|getclip|RS|RSV)\b")
                     while (!safe && g_Partial && !g_Queue.Length() && !g_Abort)
                         Agent_Sleep(100)
                     if (g_Abort)
@@ -6050,14 +6111,16 @@ Agent_InTarget(x, y) {
     return (x >= wx && x < wx + ww && y >= wy && y < wy + wh)
 }
 
-Inv_Norm(t) {
+Label_Norm(t) {
     StringLower, t, t
     return Trim(RegExReplace(t, "[^\p{L}\p{N}]+", " "))
 }
 
 ; 0-100 similarity of a wanted label to a candidate
-Inv_Score(want, have) {
-    a := Inv_Norm(want), b := Inv_Norm(have)
+Label_Score(want, have) {
+    if (Trim(want) = Trim(have) && Trim(want) != "")   ; also covers symbol labels like + or x
+        return 100
+    a := Label_Norm(want), b := Label_Norm(have)
     if (a = "" || b = "")
         return 0
     if (a == b)
@@ -6076,58 +6139,71 @@ Inv_Score(want, have) {
     return Round(200 * hit / (n + m))
 }
 
-Inv_Consider(ByRef best, want, label, x, y, hx, hy) {
-    score := (want = "") ? 100 : Inv_Score(want, label)
-    if (score < 55)
-        return
-    if (hx != "")
-        score -= Sqrt((x - hx) ** 2 + (y - hy) ** 2) / 40
-    if (!IsObject(best) || score > best.score)
-        best := {score: score, x: x, y: y}
-}
 
 ; Fresh UIA scan (then OCR if no strong match), retried while a new window is still loading.
-Agent_Invisible(verb, spec) {
-    global g_UIA_Map, g_TargetHwnd, g_Abort, g_PsOut, g_MoveOmega
-    want := Trim(spec, " `t""'"), hx := "", hy := ""
-    if (RegExMatch(want, "^(.*?)\s*@\s*(-?\d+)\s*,\s*(-?\d+)$", m))
-        want := Trim(m1, " `t""'"), hx := m2 + 0, hy := m3 + 0
-    saved := g_UIA_Map, best := "", start := A_TickCount
+; click 'label': scans when the command runs. Exact labels win; a strong fuzzy match is accepted only after waiting for an exact one.
+Agent_ClickLabel(verb, label, hx := "", hy := "") {
+    global g_UIA_Map, g_TargetHwnd, g_Abort, g_MoveOmega
+    StringLower, verb, verb
+    saved := g_UIA_Map, start := A_TickCount
     Loop {
         hwnd := g_TargetHwnd
         if (!hwnd || !WinExist("ahk_id " . hwnd))
             hwnd := WinExist("A")
         tree := UIA_ReadRaw(hwnd)
-        best := ""
+        hits := [], top := 0
         for id, el in tree.map
-            Inv_Consider(best, want, el.name . " " . el.val, el.cx, el.cy, hx, hy)
-        if (!IsObject(best) || best.score < 85) {
+            Label_Consider(hits, top, Max(Label_Score(label, el.name), Label_Score(label, el.val)), el.cx, el.cy)
+        if (top < 100) {
             ocr := OCR_CaptureWindowRegions(hwnd, tree.map)
             Loop, Parse, ocr, `n, `r
                 if (RegExMatch(Trim(A_LoopField), "^(.*)@(-?\d+),(-?\d+)$", o))
-                    Inv_Consider(best, want, o1, o2 + 0, o3 + 0, hx, hy)
+                    Label_Consider(hits, top, Label_Score(label, o1), o2 + 0, o3 + 0)
         }
-        if (IsObject(best) || g_Abort || A_TickCount - start > 4000)
+        if (top = 100 || g_Abort || A_TickCount - start > 3000)
             break
         Agent_Sleep(100)
     }
     g_UIA_Map := saved
     if (g_Abort)
         return
-    if (!IsObject(best)) {
-        g_PsOut .= "Action failed: no target matching '" . spec . "'`n"
+    ; keep the best-scoring points; with an @x,y hint keep only the nearest of them
+    best := [], near := ""
+    for i, h in hits {
+        if (h.score < top - 2)
+            continue
+        if (hx = "")
+            best.Push(h)
+        else {
+            d := (h.x - hx) ** 2 + (h.y - hy) ** 2
+            if (near = "" || d < near)
+                near := d, best := [h]
+        }
+    }
+    if (best.Length() != 1) {
+        Agent_Fail((best.Length() ? "several targets match" : "no target matches") . " '" . label . "', nothing done")
         return
     }
-    x := best.x, y := best.y
+    x := best[1].x, y := best[1].y
     g_MoveOmega := 60
-    if (verb = "hover") {
-        UI_MoveCursorSmooth(x, y, 35, false)
-        CoordMode, Mouse, Screen
-        MouseMove, %x%, %y%, 0
-        g_ExpMouseX := x, g_ExpMouseY := y
-    } else
+    if (verb = "hover")
+        Agent_ExecDoCmdInner("hover " . x . "," . y)
+    else
         Agent_ExecDoCmdInner((verb = "click" ? "xy " : verb = "dclick" ? "dxy " : "rxy ") . x . " " . y)
     g_MoveOmega := 34
+}
+
+; collects matches of 70+; the same control listed twice (button and its text) counts once
+Label_Consider(hits, ByRef top, score, x, y) {
+    if (score < 70)
+        return
+    top := Max(top, score)
+    for i, h in hits
+        if (Abs(h.x - x) < 12 && Abs(h.y - y) < 12) {
+            h.score := Max(h.score, score)
+            return
+        }
+    hits.Push({score: score, x: x, y: y})
 }
 
 ; True while the Start menu / search or the Run dialog has focus.
@@ -6150,8 +6226,9 @@ Agent_ExecDoCmdInner(cmdStr) {
     global g_UIA_Map, g_Abort, g_ExpMouseX, g_ExpMouseY, g_PsOut, g_PsBlock, g_TargetHwnd, hOrb, hToast, hCmd, hCmdBg, g_PsVisible, g_FocusGraceUntil
     if (g_Abort)
         return
-    if (RegExMatch(cmdStr, "i)^inv_(click|dclick|rclick|hover)\s+(.+)$", iv)) {
-        Agent_Invisible(iv1, iv2)
+    cmdStr := RegExReplace(cmdStr, "i)^(hover|move)\s+(-?\d+)\s+(-?\d+)\s*$", "$1 $2,$3")   ; "hover 960 540" is a point too
+    if (RegExMatch(cmdStr, "i)^(click|dclick|rclick|hover)\s+([""'])(.+)\2(?:\s*@\s*(-?\d+)\s*,\s*(-?\d+))?\s*$", q)) {
+        Agent_ClickLabel(q1, q3, q4, q5)
         return
     }
     ; "click 300,400" means coordinates, not element 300
@@ -7113,8 +7190,10 @@ Chat_Sync() {
 }
 
 Chat_Type(ch) {
-    global g_Buf, g_KeyTick, g_Hold, g_SelAll, g_Undo, g_SentLen
+    global g_Buf, g_KeyTick, g_Hold, g_SelAll, g_Undo, g_SentLen, g_Loading
     code := Ord(ch)
+    if (g_Loading && code != 27)
+        return   ; nothing is typed over "Loading..."; Esc still closes the pill
     if (code = 1 || code = 3 || code = 24 || code = 26) {   ; Ctrl+A / C / X / Z
         if (code = 1)
             g_SelAll := (g_Buf != "")
@@ -8004,7 +8083,7 @@ Chat_Gate(cmd) {
     global g_Abort
     while (!g_Abort && (GetKeyState("Shift", "P") || GetKeyState("Ctrl", "P") || GetKeyState("Alt", "P")))
         Agent_Sleep(30)
-    if (!RegExMatch(cmd, "i)^(inv_click|inv_dclick|inv_rclick|inv_hover|click|dclick|rclick|mclick|xy|dxy|rxy|drag|hover|scroll|hscroll|look)\b"))
+    if (!RegExMatch(cmd, "i)^(click|dclick|rclick|mclick|xy|dxy|rxy|drag|hover|scroll|hscroll|look)\b"))
         return true
     return true
 }
