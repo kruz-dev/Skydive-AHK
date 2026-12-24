@@ -446,6 +446,19 @@ F12::
     Agent_Stop("Stopped (F12)")
 return
 
+; Web view: X / Alt+F4 / Ctrl+W hide it instead of closing, so the chat survives.
+; Must stay above the ~LButton variants to take precedence.
+#If (WebView_OverClose())
+LButton::WebView_ToggleVisible()
+#If (EDGE_VISIBLE && WinActive("ahk_id " . EDGE_HWND))
+!F4::
+^w::
+^+w::
+^F4::
+    WebView_ToggleVisible()
+return
+#If
+
 #If (g_CmdOpen)
 ~LButton::
 ~RButton::
@@ -5004,7 +5017,7 @@ WebView_AskAI(promptText, imgB64 := "") {
             wsUrl := WebView_EnsureRunning()
             if (!WebView_Send(wsUrl, promptText))
                 return ""
-        } else
+        } else if (g_Abort || !WebView_Send(wsUrl, promptText))   ; not sent: retry once
             return ""
     }
     CDP_EvalJS(wsUrl, visJs . "try{window.__skb(true)}catch(e){}", 3000)
@@ -8378,4 +8391,19 @@ Voice_Submit(text, partial := false) {
     g_AgentBusy := true, g_Goal := text
     SetTimer, Chat_Run, -10
     Chat_Collapse()
+}
+
+; True when the cursor is on the visible web view's close button.
+WebView_OverClose() {
+    global EDGE_HWND, EDGE_VISIBLE
+    if (!EDGE_VISIBLE || !EDGE_HWND)
+        return false
+    VarSetCapacity(pt, 8, 0)
+    DllCall("GetCursorPos", "Ptr", &pt)
+    if (DllCall("GetAncestor", "Ptr", DllCall("WindowFromPoint", "Int64", NumGet(pt, 0, "Int64"), "Ptr"), "UInt", 2, "Ptr") != EDGE_HWND)
+        return false
+    lp := (NumGet(pt, 0, "Int") & 0xFFFF) | ((NumGet(pt, 4, "Int") & 0xFFFF) << 16)
+    hit := 0
+    DllCall("SendMessageTimeout", "Ptr", EDGE_HWND, "UInt", 0x84, "Ptr", 0, "Ptr", lp, "UInt", 2, "UInt", 100, "Ptr*", hit)
+    return hit = 20   ; HTCLOSE
 }
