@@ -4,7 +4,7 @@ A floating desktop AI assistant for Windows, written in AutoHotkey v1. It provid
 
 > **Status:** Experimental personal project. Review the source before running it, especially the automation and PowerShell-related features.
 
-![Command pill](screenshots/command-pill.png)
+![Command pill](screenshots/command-pill-v2.png)
 
 ![Running task (AI-enhanced mockup)](screenshots/task.png)
 
