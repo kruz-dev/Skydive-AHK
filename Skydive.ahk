@@ -126,6 +126,7 @@ global g_RealCursorHidden := false
 global g_ExpMouseX := 0, g_ExpMouseY := 0, g_DragBusy := false
 global g_SysCursorSwapped := false, g_BlankCursor := 0
 global g_MouseWatchLastX := "", g_MouseWatchLastY := ""
+global g_CursorFree := false, g_FreeX := 0, g_FreeY := 0   ; between chains the user may use the mouse
 global g_OrbDragX         := 0
 global g_OrbDragY         := 0
 global g_OrbDownSX := 0, g_OrbDownSY := 0, g_OrbStartX := 0, g_OrbStartY := 0
@@ -155,6 +156,7 @@ global hCmd               := 0
 global hCmdEdit           := 0
 global hCursor            := 0
 global hRipple            := 0
+global g_MoveOmega := 34   ; cursor spring speed (raised for inv_ actions)
 global g_CursorStretch := 0, g_CursorDirX := 1.0, g_CursorDirY := 0.0, g_CursorClickTick := 0
 global g_RippleX := 0, g_RippleY := 0, g_RippleStart := 0, g_RippleDouble := false
 
@@ -187,10 +189,10 @@ Menu, Tray, Tip, SkydiveAHK - Ctrl+Space to summon
 Menu, Tray, Add, Open Command Pill (Ctrl+Space), Menu_ToggleCmd
 Menu, Tray, Add, Show/Hide AI Mode Browser (Ctrl+Alt+B), Menu_ToggleBrowser
 Menu, Tray, Add, Set API Key..., Menu_SetApiKey
-Menu, Tray, Add, Stop Current Task (F12), Menu_Stop
+Menu, Tray, Add, Stop Current Task (F12), Menu_Stop, P100   ; outrank UI_Tick (priority 1), or AHK drops the click
 Menu, Tray, Add, Reset Session (clear chat history), Menu_ResetSession
 Menu, Tray, Add
-Menu, Tray, Add, Exit, Menu_Exit
+Menu, Tray, Add, Exit, Menu_Exit, P100   ; outrank UI_Tick (priority 1), or AHK drops the click
 
 ; Create overlays
 UI_InitOrb()
@@ -230,6 +232,14 @@ Mouse_Watch:
     ; remember when the USER last did something that switches windows (agent input is not physical)
     if (GetKeyState("LButton", "P") || GetKeyState("RButton", "P") || GetKeyState("LWin", "P") || (GetKeyState("Alt", "P") && GetKeyState("Tab", "P")))
         g_UserSwitchTick := A_TickCount
+    ; chain finished and the user moved the mouse: bring the real cursor back (virtual one stays)
+    if (g_Running && g_CursorFree && g_SysCursorSwapped) {
+        MouseGetPos, mwX, mwY
+        if (Abs(mwX - g_FreeX) > 3 || Abs(mwY - g_FreeY) > 3) {
+            Cursor_RestoreReal()
+            g_RealCursorHidden := false
+        }
+    }
     ; safety net: when no task is running, the virtual cursor must be gone
     if (!g_Running && (g_CursorVisible || g_RealCursorHidden || g_SysCursorSwapped)) {
         UI_HideCursor()
@@ -290,7 +300,8 @@ EditSel_Proc(hwnd, msg, wParam, lParam) {
         DllCall("InvalidateRect", "Ptr", hwnd, "Ptr", 0, "Int", 0)
         DllCall("UpdateWindow", "Ptr", hwnd)
     }
-    if (msg = 0x0007 || msg = 0x0030)   ; drop the native caret (it left a second, stale blinking line)
+    ; drop the native caret, whichever message (re)created it: we draw the only one
+    if (DllCall("GetFocus", "Ptr") = hwnd)
         DllCall("DestroyCaret")
     if (msg = 0x0007) {
         g_CaretOn := true
@@ -451,6 +462,7 @@ $^c::Chat_OnChar("", Chr(3))
 $^v::Chat_OnChar("", Chr(22))
 $^x::Chat_OnChar("", Chr(24))
 $^z::Chat_OnChar("", Chr(26))
+$*Backspace::Chat_OnChar("", Chr(GetKeyState("Ctrl", "P") ? 127 : 8))
 #If
 
 #If (g_Running && !g_CmdOpen)
@@ -493,10 +505,6 @@ return
 
 
 Menu_Exit:
-    SetTimer, Menu_ExitNow, -10
-return
-
-Menu_ExitNow:
     ExitApp
 return
 
@@ -2162,6 +2170,7 @@ UI_DrawArrowGlyph(pG, hx, hy, k, fillArgb, edgeArgb, edgeW, sx := 0, dx := 0, dy
     DllCall("gdiplus\GdipDeletePath", "Ptr", path)
 }
 UI_MoveCursorSmooth(targetX, targetY, durationMs := 35, doClick := true) {
+    global g_MoveOmega
     global hCursor, g_CursorX, g_CursorY, g_CursorVisible, g_Abort, g_RealCursorHidden, g_ExpMouseX, g_ExpMouseY, FAST_MODE, g_CursorStretch, g_CursorDirX, g_CursorDirY, g_SysCursorSwapped, g_MouseWatchLastX, g_MouseWatchLastY, g_OrbX, g_OrbY, g_OrbSize
     MouseGetPos, g_ExpMouseX, g_ExpMouseY
     g_CursorStretch := 0
@@ -2187,8 +2196,8 @@ UI_MoveCursorSmooth(targetX, targetY, durationMs := 35, doClick := true) {
             dt := Min(0.033, (now - tPrev) / 1000.0), tPrev := now
             if (dt <= 0)
                 dt := 0.004
-            Spring_Step(g_CursorX, vx, targetX, dt, 34)   ; critically damped, omega 34 (faster settle)
-            Spring_Step(g_CursorY, vy, targetY, dt, 34)
+            Spring_Step(g_CursorX, vx, targetX, dt, g_MoveOmega)   ; critically damped, omega 34 (faster settle)
+            Spring_Step(g_CursorY, vy, targetY, dt, g_MoveOmega)
             speed := Sqrt(vx * vx + vy * vy)
             g_CursorStretch := Min(0.50, speed / 4500.0)
             if (speed > 40)
@@ -2210,6 +2219,28 @@ UI_MoveCursorSmooth(targetX, targetY, durationMs := 35, doClick := true) {
     }
     UI_RenderCursor(false)
     g_ExpMouseX := targetX, g_ExpMouseY := targetY
+}
+
+; Chain done: unlock the physical mouse; Mouse_Watch restores the real cursor once it moves.
+Cursor_Release() {
+    global g_SysCursorSwapped, g_CursorFree, g_FreeX, g_FreeY
+    if (!g_SysCursorSwapped)
+        return
+    MouseGetPos, g_FreeX, g_FreeY
+    g_CursorFree := true
+    BlockInput, MouseMoveOff
+}
+
+; Agent acts again: lock and blank the real cursor, and put it back where the agent left it.
+Cursor_Retake() {
+    global g_CursorFree, g_FreeX, g_FreeY, g_RealCursorHidden
+    if (!g_CursorFree)
+        return
+    g_CursorFree := false
+    BlockInput, MouseMove
+    MouseMove, %g_FreeX%, %g_FreeY%, 0
+    Cursor_HideReal()
+    g_RealCursorHidden := true
 }
 
 ; Swap the system arrow/IBeam/hand/etc. cursors for a fully transparent one. Unlike ShowCursor,
@@ -2246,12 +2277,14 @@ Cursor_RestoreReal() {
 }
 
 UI_HideCursor() {
+    global g_CursorFree
     global hCursor, g_CursorVisible, g_RealCursorHidden, g_MouseWatchLastX, g_MouseWatchLastY
     global g_CursorX, g_CursorY, g_CursorStretch, g_CursorDirX, g_CursorDirY, g_OrbX, g_OrbY, g_OrbSize, FAST_MODE
     ; unlock the user's real mouse immediately so input is never blocked during the return glide
     Cursor_RestoreReal()
     BlockInput, MouseMoveOff
     g_RealCursorHidden := false
+    g_CursorFree := false
     g_MouseWatchLastX := "", g_MouseWatchLastY := ""
     if (g_CursorVisible && !FAST_MODE) {
         targetX := Round(g_OrbX + g_OrbSize / 2)
@@ -2616,6 +2649,7 @@ UI_CmdLayout(w, h, show := true) {
     g_CmdX := x, g_CmdY := y, g_CmdW := w, g_CmdH := h
     ew := w - 60, eh := h - 18
     GuiControl, Cmd:Move, CmdInput, x18 y9 w%ew% h%eh%
+    Cmd_Wipe()
     if (show) {
         Gui, CmdBg:Show, x%x% y%y% w%w% h%h% NA
         Gui, Cmd:Show, x%x% y%y% w%w% h%h% NA
@@ -2656,8 +2690,11 @@ UI_CmdMorphStep() {
 
 ; One critically damped spring step: a = w^2 (target - x) - 2 w v  (zeta = 1)
 Spring_Step(ByRef x, ByRef v, target, dt, omega) {
-    v += (omega * omega * (target - x) - 2 * omega * v) * dt
-    x += v * dt
+    n := Ceil(dt / 0.008), h := dt / n   ; substeps: a large frame dt makes Euler diverge (shaking cursor)
+    Loop, %n% {
+        v += (omega * omega * (target - x) - 2 * omega * v) * h
+        x += v * h
+    }
 }
 
 ; Keeps the bar docked under the orb while it is dragged or snapped.
@@ -2689,9 +2726,13 @@ UI_Tick:
         g_TkBoostUntil := tkNow + 900
     }
     UI_OrbHoverStep()
-    if (tkNow - g_LastOrbFrame >= ((g_AgentState != "idle" || g_VoiceOn || tkNow < g_TkBoostUntil) ? 16 : 33)) {
+    if (orbCost = "")
+        orbCost := 0
+    typing := g_CmdOpen && tkNow - g_KeyTick < 600   ; typing has priority over orb animation
+    if (tkNow - g_LastOrbFrame >= (typing ? 150 : (g_AgentState != "idle" || g_VoiceOn || tkNow < g_TkBoostUntil) ? 16 : 33) + orbCost * 2) {
         g_LastOrbFrame := tkNow
         UI_RenderOrb()
+        orbCost := A_TickCount - tkNow   ; slow PC: draw the orb less often
     }
     UI_OrbSnapStep()
     Board_Tick()
@@ -3804,6 +3845,8 @@ FastRules(t) {
 WebView_FixRules(t) {
     t := StrReplace(t, "MUST end with one RS (or RS for visual results).", "MUST end with one RS ONLY when text or UI state must be read back; for hold, key presses, games, music/piano, or animations, omit RS and reply DONE: <3-7 words> after the DO chain runs. Never write DONE: without a DO chain that actually ran.")
     t := StrReplace(t, "Anything about looks or visual presence (including 'do you see') needs RS before you answer.", "You cannot see images in this mode. For questions about looks, say you cannot see them; use RS only for text on screen.")
+    if (InStr(t, "VERIFY:"))
+        t .= "`nDRAWING (OVERRIDE): you cannot see the result, so never use RS or scroll/zoom for drawing or painting. Put open plus every drag in ONE chain, then DONE: on the next line of the SAME reply. open already waits for the new window. Example: draw a box in paint -> DO: open mspaint || drag 650,300 950,300 || drag 950,300 950,550 || drag 950,550 650,550 || drag 650,550 650,300`nDONE: Box drawn in MS Paint.`n"
     return t
 }
 
@@ -5424,10 +5467,12 @@ Agent_Run(userGoal) {
                     }
                     if (RegExMatch(stepCmd, "i)^(ps(\s|$)|getclip\b)"))
                         wantRead := true
+                    Cursor_Retake()
                     Agent_ExecDoCmd(stepCmd)
                     if (InStr(g_PsOut, "PS> failed:"))
                         wantRead := true   ; let the model see the error
                 }
+                Cursor_Release()
                 if (g_Abort)
                     return
                 cleanMsg := Trim(RegExReplace(rawJson, "im)(DO:|\bNEED_SCREEN\b)[^\r\n]*", ""))
@@ -5911,7 +5956,7 @@ Inv_Consider(ByRef best, want, label, x, y, hx, hy) {
 
 ; Fresh UIA scan (then OCR if no strong match), retried while a new window is still loading.
 Agent_Invisible(verb, spec) {
-    global g_UIA_Map, g_TargetHwnd, g_Abort, g_PsOut
+    global g_UIA_Map, g_TargetHwnd, g_Abort, g_PsOut, g_MoveOmega
     want := Trim(spec, " `t""'"), hx := "", hy := ""
     if (RegExMatch(want, "^(.*?)\s*@\s*(-?\d+)\s*,\s*(-?\d+)$", m))
         want := Trim(m1, " `t""'"), hx := m2 + 0, hy := m3 + 0
@@ -5932,7 +5977,7 @@ Agent_Invisible(verb, spec) {
         }
         if (IsObject(best) || g_Abort || A_TickCount - start > 4000)
             break
-        Agent_Sleep(300)
+        Agent_Sleep(100)
     }
     g_UIA_Map := saved
     if (g_Abort)
@@ -5942,6 +5987,7 @@ Agent_Invisible(verb, spec) {
         return
     }
     x := best.x, y := best.y
+    g_MoveOmega := 60
     if (verb = "hover") {
         UI_MoveCursorSmooth(x, y, 35, false)
         CoordMode, Mouse, Screen
@@ -5949,6 +5995,7 @@ Agent_Invisible(verb, spec) {
         g_ExpMouseX := x, g_ExpMouseY := y
     } else
         Agent_ExecDoCmdInner((verb = "click" ? "xy " : verb = "dclick" ? "dxy " : "rxy ") . x . " " . y)
+    g_MoveOmega := 34
 }
 
 Agent_ExecDoCmd(cmdStr) {
@@ -6145,11 +6192,24 @@ Agent_ExecDoCmdInner(cmdStr) {
     } else if (RegExMatch(cmdStr, "i)^open\s+(.+)", m)) {
         target := Trim(m1)
         g_FocusGraceUntil := A_TickCount + 5000
+        prevWin := WinExist("A"), opened := true
         try
             Run, %target%
-        catch
+        catch {
+            opened := false
             Agent_Fail("could not open " . target)
-        Sleep, 300
+        }
+        ; wait (max 4s) for the new window, so later steps in the same chain land in it
+        t0 := A_TickCount
+        while (opened && !g_Abort && A_TickCount - t0 < 4000) {
+            act := WinExist("A")
+            if (act && act != prevWin && !Skydive_IsOwn(act)) {
+                g_TargetHwnd := act
+                break
+            }
+            Sleep, 50
+        }
+        Sleep, 500
     } else if (RegExMatch(cmdStr, "i)^drag\s+(\S+)\s+(?:to\s+)?(\S+)", m)) {
         if (Agent_ResolvePt(m1, x1, y1) && Agent_ResolvePt(m2, x2, y2))
             Agent_Drag(x1, y1, x2, y2)
@@ -6670,17 +6730,20 @@ Chat_Capture(on, keep := false) {
         g_Hook.Stop()
     g_Hook := ""
     SetTimer, Chat_Tick, Off
+    SetTimer, Chat_Poll, Off
     SetTimer, Pause_Hide, Off
     if (!on)
         return
     if (!keep)
         g_Buf := "", g_SentLen := 0, g_Ghost := "", g_SentTick := 0, Ghost_Place(0)
     g_Hold := false
-    g_Hook := InputHook("I L16383")   ; I: the agent's own keystrokes pass through to the target app
+    g_Hook := InputHook("I B L16383")   ; B: Backspace arrives as a character, in order   ; I: the agent's own keystrokes pass through to the target app
     g_Hook.OnChar := Func("Chat_OnChar")
     g_Hook.OnKeyDown := Func("Chat_OnKey")
     g_Hook.KeyOpt("{Enter}{NumpadEnter}{Backspace}{Escape}{Space}{Tab}{Delete}", "+SN")
+    global g_Seen := 0
     g_Hook.Start()
+    SetTimer, Chat_Poll, 30
     Chat_Show()
     SetTimer, Chat_Tick, 100
     Critical, Off
@@ -6815,8 +6878,14 @@ Chat_Show() {
     ; Without this the caret can stay parked off-screen / in place as text grows.
     DllCall("SendMessage", "Ptr", hCmdEdit, "UInt", 0x00B7, "Ptr", 0, "Ptr", 0)
     UI_CmdResize()
-    DllCall("InvalidateRect", "Ptr", hCmdEdit, "Ptr", 0, "Int", 0)
+    Cmd_Wipe()
     Chat_Redraw()
+}
+
+; erase and repaint the whole text window and its field (no stale carets)
+Cmd_Wipe() {
+    global hCmd
+    DllCall("RedrawWindow", "Ptr", hCmd, "Ptr", 0, "Ptr", 0, "UInt", 0x185)
 }
 
 ; Coalesced redraw for per-keystroke updates. Each Chat_Show is a full text
@@ -6829,7 +6898,7 @@ Chat_ShowCoalesced() {
     if (g_ShowPending)
         return   ; repaint already queued: re-arming would postpone it for as long as typing continues
     g_ShowPending := true
-    SetTimer, Chat_ShowFlush, -25, -1   ; low priority: key callbacks interrupt the repaint, never wait on it
+    SetTimer, Chat_ShowFlush, -25, 0   ; normal priority: a lower one is starved by the orb animation
 }
 
 Chat_ShowFlush:
@@ -6844,11 +6913,45 @@ Chat_Redraw() {
     UI_RenderCmdBg(g_CmdX, g_CmdY, g_CmdW, g_CmdH)
 }
 
+; Callbacks only wake Chat_Sync: some get lost under load, but the hook's Input buffer never does.
 Chat_OnChar(ih, ch) {
     Critical
-    global g_Buf, g_KeyTick, g_Hold
-    global g_SelAll, g_Undo, g_SentLen
-    code := Asc(ch)
+    Chat_Sync()
+    if (!IsObject(ih))   ; Ctrl+A/C/V/X/Z hotkeys
+        Chat_Type(ch)
+}
+
+Chat_OnKey(ih, vk, sc) {
+    Critical
+    global g_Buf, g_KeyTick, g_Hold, g_SelAll, g_Undo, g_SentLen
+    Chat_Sync()
+    if (vk = 46 && g_SelAll) {   ; Delete removes a Ctrl+A selection
+        g_Undo := g_Buf, g_Buf := "", g_SelAll := false, g_SentLen := 0
+        g_Hold := true, g_KeyTick := A_TickCount
+        Chat_Show()
+    }
+}
+
+; applies every not-yet-seen character of the hook's buffer, in typing order
+Chat_Sync() {
+    Critical
+    global g_Hook, g_Seen
+    hook := g_Hook
+    while (IsObject(hook) && hook = g_Hook) {
+        all := hook.Input
+        if (g_Seen >= StrLen(all))
+            break
+        g_Seen += 1
+        c := SubStr(all, g_Seen, 1)
+        code := Ord(c)
+        if (code != 1 && code != 3 && code != 8 && code != 22 && code != 24 && code != 26 && code != 127)   ; the hotkeys handle these
+            Chat_Type(c)
+    }
+}
+
+Chat_Type(ch) {
+    global g_Buf, g_KeyTick, g_Hold, g_SelAll, g_Undo, g_SentLen
+    code := Ord(ch)
     if (code = 1 || code = 3 || code = 24 || code = 26) {   ; Ctrl+A / C / X / Z
         if (code = 1)
             g_SelAll := (g_Buf != "")
@@ -6861,44 +6964,23 @@ Chat_OnChar(ih, ch) {
         }
         g_KeyTick := A_TickCount, g_Hold := true
         Chat_Show()
-        return
-    }
-    if (code = 22)
-        ch := StrReplace(Clipboard, "`r")
-    else if (code < 32 || code = 32 || code = 127)
-        return
-    if (ch = "")
-        return
-    g_Undo := g_Buf
-    if (g_SelAll)
-        g_Buf := "", g_SelAll := false, g_SentLen := 0
-    g_Buf .= ch, g_KeyTick := A_TickCount, g_Hold := false
-    Chat_ShowCoalesced()
-}
-
-Chat_OnKey(ih, vk, sc) {
-    Critical
-    global g_Buf, g_KeyTick, g_Hold
-    if (vk = 9) {   ; Tab: autocomplete /settings when ghost suggestion is showing
+    } else if (code = 9) {   ; Tab: autocomplete /settings
         if (g_Buf != "" && StrLen(g_Buf) < 9 && SubStr("/settings", 1, StrLen(g_Buf)) = Format("{:L}", g_Buf)) {
             g_Buf := "/settings", g_KeyTick := A_TickCount
             Chat_Show()
         }
-        return
-    }
-    if (vk = 27) {
+    } else if (code = 27) {   ; Esc: clear first, then close
         if (Trim(g_Buf) != "")
-            Chat_ClearDraft()   ; first Esc clears the typed text
+            Chat_ClearDraft()
         else
-            SetTimer, Chat_Close, -1   ; empty box: Esc closes the bar
-    } else if (vk = 8) {
-        global g_SelAll, g_Undo, g_SentLen
+            SetTimer, Chat_Close, -1
+    } else if (code = 8 || code = 127) {   ; Backspace / Ctrl+Backspace
         if (g_Buf = "")
             return
         g_Undo := g_Buf
         if (g_SelAll)
             g_Buf := "", g_SelAll := false, g_SentLen := 0
-        else if (GetKeyState("Ctrl", "P"))
+        else if (code = 127)
             g_Buf := RegExReplace(g_Buf, "\S*\s*$")
         else {
             last := Ord(SubStr(g_Buf, 0))   ; emoji = two UTF-16 units
@@ -6906,31 +6988,34 @@ Chat_OnKey(ih, vk, sc) {
         }
         g_Hold := true, g_KeyTick := A_TickCount
         Chat_ShowCoalesced()
-    } else if (vk = 46) {   ; Delete removes a Ctrl+A selection
-        global g_SelAll, g_Undo, g_SentLen
-        if (g_SelAll) {
-            g_Undo := g_Buf, g_Buf := "", g_SelAll := false, g_SentLen := 0
-            g_Hold := true, g_KeyTick := A_TickCount
-            Chat_Show()
+    } else if (code = 10 || code = 13) {
+        if (!GetKeyState("Shift", "P")) {
+            Chat_Flush()
+            return
         }
-    } else if (vk = 32) {
+        g_Undo := g_Buf
+        if (g_SelAll)
+            g_Buf := "", g_SelAll := false
+        g_Buf .= "`n", g_KeyTick := A_TickCount
+        Chat_Show()
+    } else if (code >= 32 || code = 22) {
+        if (code = 22)
+            ch := StrReplace(Clipboard, "`r")
+        if (ch = "")
+            return
         g_Undo := g_Buf
         if (g_SelAll)
             g_Buf := "", g_SelAll := false, g_SentLen := 0
-        g_Buf .= " ", g_KeyTick := A_TickCount, g_Hold := false
+        g_Buf .= ch, g_KeyTick := A_TickCount, g_Hold := false
         Chat_ShowCoalesced()
-    } else if (vk = 13) {
-        if (GetKeyState("Shift", "P")) {
-            global g_SelAll, g_Undo
-            g_Undo := g_Buf
-            if (g_SelAll)
-                g_Buf := "", g_SelAll := false
-            g_Buf .= "`n", g_KeyTick := A_TickCount
-            Chat_Show()
-        } else
-            Chat_Flush()
     }
 }
+
+Chat_Poll:
+    Chat_Sync()
+    if (IsObject(g_Hook) && !g_Hook.InProgress)   ; buffer full: start a fresh hook
+        Chat_Capture(true, true)
+return
 
 ; Clears the typed draft (the box stays open).
 Chat_ClearDraft() {
@@ -6959,6 +7044,7 @@ Settings_Defaults() {
     global g_SetDebug := false, g_SetReasoningEffort := "none"
     global g_SetFileDir := A_Temp . "\SkydiveAHK", g_SetFile := A_Temp . "\SkydiveAHK\settings.ini"
     FileDelete, %A_ScriptDir%\api_debug.log
+    FileDelete, %A_ScriptDir%\skydive_keys.log
     FileDelete, %A_ScriptDir%\ocr_debug.txt
     FileDelete, %A_ScriptDir%\skydive_last_vision.jpg
 }
@@ -7167,12 +7253,12 @@ SD_Render() {
     if (SD.hover = "close")
         SD_Box(g, 428, 16, 32, 32, 16, 0xFFF2F2F4)
     SD_Text(g, Chr(0x00D7), 428, 16, 32, 32, 18, 0xFF0A0A0A, false, true)
-    for i, y in [84, 262, 426, 710]
+    for i, y in [84, 298, 462, 710]
         SD_Box(g, 28, y, 424, 1, 0.5, 0xFFE2E2E6)
 
     SD_Text(g, "Connection", 28, 92, 300, 24, 11.5, 0xFF71717A, true)
-    SD_Text(g, "Vision and streaming", 28, 270, 300, 24, 11.5, 0xFF71717A, true)
-    SD_Text(g, "Agent and screen reading", 28, 434, 300, 24, 11.5, 0xFF71717A, true)
+    SD_Text(g, "Vision and streaming", 28, 306, 300, 24, 11.5, 0xFF71717A, true)
+    SD_Text(g, "Agent and screen reading", 28, 470, 300, 24, 11.5, 0xFF71717A, true)
 
     ; connection
     SD_Text(g, "Provider", 28, 122, 140, 24)
@@ -7195,19 +7281,24 @@ SD_Render() {
     SD_Box(g, 180, 228, 272, 28, 8, v.web ? 0xFFFAFAFA : 0xFFF4F4F5)
     if (v.web)
         SD_Text(g, "Not needed in Web mode", 192, 228, 240, 28, 12, 0xFF71717A)
+    effortNames := ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+    if (v.web) {
+        SD_Text(g, "Reasoning effort", 28, 264, 150, 24)
+        SD_Box(g, 180, 264, 272, 28, 8, 0xFFFAFAFA)
+        SD_Text(g, "Not needed in Web mode", 192, 264, 240, 28, 12, 0xFF71717A)
+    } else
+        SD_Slider(g, "reasoning", 278, v.reasoning, 1, 7, "Reasoning effort", effortNames[v.reasoning])
 
     ; vision
-    SD_Text(g, "Live streaming", 28, 298, 250, 24)
+    SD_Text(g, "Live streaming", 28, 334, 250, 24)
     if (v.frames = 1)
-        SD_Text(g, "Needs 2 or more frames", 200, 298, 190, 24, 11, 0xFF71717A)
-    SD_Toggle(g, "live", 412, 299, v.live && v.frames > 1, v.frames > 1)
-    SD_Slider(g, "frames", 342, v.frames, 1, 5, "Max frames", v.frames)
-    SD_Slider(g, "fps", 374, v.fps, 1, 10, "Stream rate", v.fps . " FPS")
-    SD_Slider(g, "cap", 406, v.cap, 1, 5, "Width", v.cap * 200 . "px")
+        SD_Text(g, "Needs 2 or more frames", 200, 334, 190, 24, 11, 0xFF71717A)
+    SD_Toggle(g, "live", 412, 335, v.live && v.frames > 1, v.frames > 1)
+    SD_Slider(g, "frames", 378, v.frames, 1, 5, "Max frames", v.frames)
+    SD_Slider(g, "fps", 410, v.fps, 1, 10, "Stream rate", v.fps . " FPS")
+    SD_Slider(g, "cap", 442, v.cap, 1, 5, "Width", v.cap * 200 . "px")
 
     ; agent
-    effortNames := ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
-    SD_Slider(g, "reasoning", 480, v.reasoning, 1, 7, "Reasoning effort", effortNames[v.reasoning])
     SD_Text(g, "Fast mode", 28, 502, 200, 24)
     SD_Toggle(g, "fast", 412, 503, v.fast)
     SD_Text(g, "Execute as you type", 28, 536, 250, 24)
@@ -7261,8 +7352,8 @@ SD_In(x, y, bx, by, bw, bh) {
 SD_Hit(x, y) {
     global SD
     for id, r in {close: [428,16,32,32], mode1: [183,123,134,22], mode2: [321,123,134,22], eye: [400,192,52,28]
-        , live: [412,299,40,22], frames: [176,330,212,24], fps: [176,362,212,24], cap: [176,394,212,24]
-        , reasoning: [176,468,212,24], fast: [412,503,40,22], auto: [412,537,40,22], words: [176,570,212,24]
+        , live: [412,335,40,22], frames: [176,366,212,24], fps: [176,398,212,24], cap: [176,430,212,24]
+        , reasoning: [176,266,212,24], fast: [412,503,40,22], auto: [412,537,40,22], words: [176,570,212,24]
         , depth1: [180,604,40,28], depth2: [268,604,40,28], max1: [180,642,40,28], max2: [268,642,40,28]
         , debug: [412,681,40,22]
         , reset: [28,724,140,36], cancel: [292,724,84,36], save: [384,724,84,36]}
@@ -7299,7 +7390,7 @@ SD_Down(wParam, lParam, msg, hwnd) {
         v.depth := Max(1, Min(40, v.depth + (id = "depth2" ? 1 : -1)))
     else if (id = "max1" || id = "max2")
         v.max := Max(50, Min(5000, v.max + (id = "max2" ? 50 : -50)))
-    else if (id = "frames" || id = "fps" || id = "cap" || id = "words" || id = "reasoning")
+    else if (id = "frames" || id = "fps" || id = "cap" || id = "words" || (id = "reasoning" && !v.web))
         SD.down := id
     SD_Render()
     return 0
@@ -7395,7 +7486,7 @@ SD_Save() {
     ControlGetText, model,, % "ahk_id " SD.model.edit
     ControlGetText, key,, % "ahk_id " SD.key.edit
     ControlGetText, base,, % "ahk_id " SD.base.edit
-    wasWeb := g_WebViewMode
+    wasWeb := g_WebViewMode, wasFast := FAST_MODE
     g_WebViewMode := v.web
     needRestart := (wasWeb != g_WebViewMode)   ; Provider change: the ChatGPT session is set up at launch
     if (!v.web) {
@@ -7407,6 +7498,7 @@ SD_Save() {
             API_BASE_URL := RegExReplace(Trim(base), "/+$")
     }
     FAST_MODE := !!v.fast, g_AutoFlush := !!v.auto
+    fastChanged := (wasFast != FAST_MODE)
     g_SetLive := (v.live && v.frames > 1), g_SetFrames := v.frames, g_SetFps := v.fps, g_SetWords := v.words
     g_SetUiaDepth := v.depth, g_SetUiaCap := v.max, g_SetCapIdx := v.cap, g_SetCapPx := v.cap * 200
     g_SetDebug := !!v.debug
@@ -7414,6 +7506,7 @@ SD_Save() {
     g_SetReasoningEffort := effortLevels[v.reasoning]
     if (!g_SetDebug) {
         FileDelete, %A_ScriptDir%\api_debug.log
+        FileDelete, %A_ScriptDir%\skydive_keys.log
         FileDelete, %A_ScriptDir%\ocr_debug.txt
         FileDelete, %A_ScriptDir%\skydive_last_vision.jpg
     }
@@ -7424,8 +7517,8 @@ SD_Save() {
         , Debug: g_SetDebug, ReasoningEffort: g_SetReasoningEffort}
         IniWrite, %val%, %g_SetFile%, Settings, %name%
     SD_Close()
-    if (needRestart)
-        Restart_Prompt("Provider")
+    if (needRestart || fastChanged)
+        Restart_Prompt(needRestart ? "Provider" : "Fast mode")
     else
         UI_ShowToast("Settings saved", 1500, "idle")
 }
@@ -7639,6 +7732,11 @@ Chat_Flush(final := true) {
     global g_Loading
     if (g_Loading)
         return   ; text stays in the pill and goes out once loaded
+    global g_Hook, g_SetDebug
+    if (final && g_SetDebug && IsObject(g_Hook)) {   ; key-drop diagnosis: what the hook saw vs what the pill kept
+        seen := g_Hook.Input
+        FileAppend, % "hook=[" . seen . "]`npill=[" . g_Buf . "]`n`n", %A_ScriptDir%\skydive_keys.log, UTF-8
+    }
     if (!final && InStr(g_Buf, "/"))
         return   ; slash commands are never partially sent
     if (final && RegExMatch(Trim(g_Buf), "i)^/settings$")) {
@@ -7712,9 +7810,14 @@ Ghost_Start(text) {
 
 Ghost_Place(px) {
     global g_CmdW
-    off := Round(px * 96 / A_ScreenDPI)
-    x := 18 + off, w := Max(20, g_CmdW - 60 - off)
+    global hCmdEdit
+    ; only slide the field: narrowing it re-wrapped new text and scrolled it out of view
+    off := Min(Round(px * 96 / A_ScreenDPI), (g_CmdW - 60) // 2)
+    x := 18 + off, w := g_CmdW - 60
     GuiControl, Cmd:MoveDraw, CmdInput, x%x% w%w%
+    SendMessage, 0x00B6, 0, -1000,, ahk_id %hCmdEdit%   ; EM_LINESCROLL to the top,
+    SendMessage, 0x00B7, 0, 0,, ahk_id %hCmdEdit%       ; then keep the typing position visible
+    Cmd_Wipe()
 }
 
 Chat_Drain() {
