@@ -2,7 +2,13 @@
 
 A floating desktop AI assistant for Windows, written in AutoHotkey v1. It provides a compact command pill, an animated status orb, screen/UI perception, and desktop automation actions.
 
-> **Status:** Experimental personal project. Review the source before running it, especially the automation and PowerShell-related features. This repository intentionally contains no screenshots.
+> **Status:** Experimental personal project. Review the source before running it, especially the automation and PowerShell-related features.
+
+![Command pill](screenshots/command-pill.png)
+
+![Running task (AI-enhanced mockup)](screenshots/task.png)
+
+*AI-enhanced mockup, not an actual screenshot.*
 
 ## Features
 
@@ -88,6 +94,7 @@ Skydive can inspect screen/UI content and control desktop applications. Treat it
 .
 ├── Skydive.ahk
 ├── README.md
+├── screenshots/
 ├── LICENSE
 ├── SECURITY.md
 └── .gitignore
