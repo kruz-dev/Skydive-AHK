@@ -100,7 +100,3 @@ Bug reports and focused pull requests are welcome. Include your Windows version 
 ## License
 
 MIT. See [LICENSE](LICENSE).
-
-```[cite: 1, 2]
-
-```
