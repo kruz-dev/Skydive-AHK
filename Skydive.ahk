@@ -4440,9 +4440,23 @@ WebView_ResetSession() {
     return WebView_WaitReady()
 }
 
+; JS: finds ChatGPT replies. Its markup differs between accounts and changes over time, so try several.
+; __skR() = reply nodes, __skK(list) = identity of the newest one.
+WebView_RepliesJS() {
+    js := "window.__skR=function(){var s=['[data-assistant-markdown]','[data-message-role=assistant]','[data-response-body]','[data-message-author-role=assistant]','[data-turn=assistant]','.agent-turn','main .markdown'];for(var i=0;i<s.length;i++){var n=document.querySelectorAll(s[i]);if(n.length)return n;}return [];};"
+        . "window.__skK=function(p){if(!p.length)return '';var e=p[p.length-1],t=e.closest('[data-testid^=conversation-turn]');return e.getAttribute('data-response-body')||e.getAttribute('data-message-id')||(t&&t.getAttribute('data-testid'))||('n'+p.length);};"
+    return js
+}
+
+; Logs the tags around the newest DO: text on the page, to find the right reply selector.
+WebView_DumpReply(wsUrl) {
+    js := "(function(){var a=document.querySelectorAll('main *, body *'),e=null;for(var i=0;i<a.length;i++){if((a[i].textContent||'').trim().indexOf('DO:')===0)e=a[i];}if(!e){var m=document.querySelector('main')||document.body,d={};m.querySelectorAll('*').forEach(function(x){for(var k=0;k<x.attributes.length;k++){var q=x.attributes[k];if(q.name.indexOf('data-')===0)d[q.name+(/role|testid|turn/.test(q.name)?'='+q.value.slice(0,30):'')]=1;}});return 'no DO: on '+location.href+' | visible='+document.visibilityState+' size='+innerWidth+'x'+innerHeight+' iframes='+document.querySelectorAll('iframe').length+' | attrs: '+Object.keys(d).slice(0,60).join(', ')+' | text end: '+(m.innerText||'').slice(-500).replace(/\s+/g,' ');}var o=[];while(e&&e.tagName!=='BODY'){var at=[];for(var j=0;j<e.attributes.length;j++)at.push(e.attributes[j].name+'='+e.attributes[j].value.slice(0,40));o.push(e.tagName+' '+at.join(' '));e=e.parentElement;}return o.join(' < ');})()"
+    DebugLog("Reply DOM: " . CDP_EvalJS(wsUrl, js, 4000))
+}
+
 ; Ask ChatGPT Web (https://chatgpt.com) via invisible Edge WebView (multi-selector, zero leaks)
 WebView_GetAssistantJS() {
-    js := "(function(){"
+    js := "(function(){" . WebView_RepliesJS()
         . "function ser(n){if(n.nodeType===3)return n.nodeValue;if(n.nodeType!==1)return '';var g=n.tagName;if(stop||(n.classList&&n.classList.contains('sr-only'))||n.getAttribute('role')==='status')return '';if(g==='BUTTON'&&/^(Read aloud|More actions)/.test(n.getAttribute('aria-label')||'')){stop=true;return '';}if(g==='BUTTON'||g==='STYLE'||g==='SCRIPT'||g==='svg')return '';if(g==='PRE'){var c=n.querySelector('code');return '\n``````\n'+((c||n).textContent||'').replace(/\n$/,'')+'\n``````\n';}if(n.classList&&n.classList.contains('cm-content')){var ls=n.querySelectorAll('.cm-line'),o=[];for(var i=0;i<ls.length;i++)o.push(ls[i].textContent);return '\n``````\n'+o.join('\n')+'\n``````\n';}if(g==='BR')return '\n';var s='';for(var k=n.firstChild;k;k=k.nextSibling)s+=ser(k);if(/^(P|DIV|LI|H[1-6]|UL|OL|TR|BLOCKQUOTE|SECTION|TABLE)$/.test(g))s='\n'+s+'\n';return s;}"
         . "function fixCode(root,t){var bl=root.querySelectorAll('pre, .cm-content');for(var i=0;i<bl.length;i++){var b=bl[i];"
         . "if(b.parentElement&&b.parentElement.closest('pre, .cm-content'))continue;"
@@ -4452,8 +4466,8 @@ WebView_GetAssistantJS() {
         . "var pos=t.indexOf(it);if(pos>=0)t=t.slice(0,pos)+'\n``````\n'+raw+'\n``````\n'+t.slice(pos+it.length);}return t;}"
         . "function pickText(n){return n?n.a:'';}"
         . "var stop=false;function getNodes(){stop=false;"
-        . "  var all=document.querySelectorAll('[data-response-body]');if(!all.length)return [];"
-        . "  var e=all[all.length-1];if(e.getAttribute('data-response-body')===window.__skPrev)return [];"
+        . "  var all=window.__skR();if(!all.length)return [];"
+        . "  var e=all[all.length-1];if(window.__skK(all)===window.__skPrev)return [];"
         . "  var t=ser(e).replace(/\r\n/g,'\n').replace(/\n{3,}/g,'\n\n').trim();"
         . "  return t?[{a:t}]:[];"
         . "}"
@@ -4939,7 +4953,7 @@ WebView_Send(wsUrl, q) {
     global g_Abort
     static seq := 0
     id := A_TickCount . "-" . (++seq)
-    js := "(function(){var id=" . Jxon_Dump(id) . ",q=" . Jxon_Dump(q) . ";"
+    js := "(function(){" . WebView_RepliesJS() . "var id=" . Jxon_Dump(id) . ",q=" . Jxon_Dump(q) . ";"
         . "if(window.__skSent===id)return 'SENT';"
         . "var el=document.querySelector('#prompt-textarea')||document.querySelector('div[contenteditable=\""true\""]')||document.querySelector('textarea');"
         . "if(!el)return 'NO_BOX';"
@@ -4949,7 +4963,7 @@ WebView_Send(wsUrl, q) {
         . "var get=function(){return ta?el.value:el.innerText;};"
         . "var submit=function(){var f=el.closest('form');if(f&&f.requestSubmit)f.requestSubmit();else{el.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true,cancelable:true}));el.dispatchEvent(new KeyboardEvent('keyup',{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true}));}};"
         . "if(window.__skPending===id){"
-        . "var p=document.querySelectorAll('[data-response-body]'),changed=p.length>(window.__skBeforeCount||0)||(p.length&&p[p.length-1].getAttribute('data-response-body')!==window.__skPrev);"
+        . "var p=window.__skR(),changed=p.length>(window.__skBeforeCount||0)||(p.length&&window.__skK(p)!==window.__skPrev);"
         . "if(norm(get())!==norm(q)||stop||changed){window.__skSent=id;return 'SENT';}"
         . "if(Date.now()-window.__skPendingAt<1200)return 'WAIT';"
         . "if(window.__skFallback!==id){window.__skFallback=id;window.__skPendingAt=Date.now();submit();return 'WAIT';}"
@@ -4957,7 +4971,7 @@ WebView_Send(wsUrl, q) {
         . "if(stop){stop.click();return 'BUSY';}"
         . "if(norm(get())===norm(q)){"
         . "var b=document.querySelector('button[data-testid=\""send-button\""]')||document.querySelector('#composer-submit-button')||document.querySelector('button[aria-label*=\""Send\""]')||(el.closest('form')&&el.closest('form').querySelector('button[type=submit]'));"
-        . "var p=document.querySelectorAll('[data-response-body]');window.__skPrev=p.length?p[p.length-1].getAttribute('data-response-body'):'';"
+        . "var p=window.__skR();window.__skPrev=window.__skK(p);"
         . "window.__skBeforeCount=p.length;window.__skPending=id;window.__skPendingAt=Date.now();"
         . "if(b&&!b.disabled&&b.getAttribute('aria-disabled')!=='true')b.click();"
         . "else{window.__skFallback=id;submit();}return 'WAIT';}"
@@ -4998,13 +5012,16 @@ WebView_Send(wsUrl, q) {
             wsUrl := fresh
     }
     DebugLog("WebView_Send failed, last state=" . r)
+    WebView_DumpReply(wsUrl)
     WebView_ClearComposer(wsUrl)   ; never leave a draft behind
     return false
 }
 
 WebView_AskAI(promptText, imgB64 := "") {
     global g_Abort, g_LastReturnedReply, AI_URL, g_StreamActive
+    DebugLog("AskAI: begin")
     wsUrl := WebView_EnsureRunning()
+    DebugLog("AskAI: page target found=" . (wsUrl != ""))
     if (wsUrl = "")
         return ""
 
@@ -5037,6 +5054,7 @@ WebView_AskAI(promptText, imgB64 := "") {
         } else if (g_Abort || !WebView_Send(wsUrl, promptText))   ; not sent: retry once
             return ""
     }
+    DebugLog("AskAI: prompt sent")
     CDP_EvalJS(wsUrl, visJs . "try{window.__skb(true)}catch(e){}", 3000)
 
     ; Poll for a brand-new assistant message (count increase OR changed last text)
@@ -5047,7 +5065,7 @@ WebView_AskAI(promptText, imgB64 := "") {
         . "if(!count) return '';"
         . "var txt=pickText(ns[count-1]);"
         . "if(!txt) return '';"
-        . "var busy=!!document.querySelector('button[data-testid=""stop-button""], button[aria-label*=""Stop""]');"
+        . "var busy=!!document.querySelector('button[data-testid=""stop-button""], button[aria-label*=""Stop""]');var la=window.__skR(),lm=la.length&&la[la.length-1].closest('[data-message-complete=false]');if(lm)busy=true;"
         . "return (busy?'__BUSY__':'') + count + '|' + txt;"
         . "})()"
 
@@ -5055,6 +5073,7 @@ WebView_AskAI(promptText, imgB64 := "") {
     stableTicks := 0
     raw := ""
     tWait := A_TickCount
+    tLog := A_TickCount
     lastStreamTxt := "", lastStreamTick := 0, streamEnded := false
     Loop, 2400 {
         if (g_Abort) {
@@ -5083,6 +5102,11 @@ WebView_AskAI(promptText, imgB64 := "") {
         }
 
         raw := CDP_EvalJS(wsUrl, pollJs, 4000)
+        if (A_TickCount - tLog > 10000) {
+            tLog := A_TickCount
+            DebugLog("AskAI: waiting, read=" . SubStr(raw, 1, 120))
+            WebView_DumpReply(wsUrl)
+        }
         if (raw = "")
             continue
 
@@ -5156,6 +5180,8 @@ WebView_AskAI(promptText, imgB64 := "") {
         Stream_Finish(lastText)
         return lastText
     }
+    WebView_DumpReply(wsUrl)
+    DebugLog("WebView_AskAI: no reply found. Page: " . CDP_EvalJS(wsUrl, "location.href+' roles='+document.querySelectorAll('[data-message-author-role]').length+' bodies='+document.querySelectorAll('[data-response-body]').length+' markdown='+document.querySelectorAll('.markdown').length", 3000))
     Stream_Finish("")
     return ""
 }
@@ -5464,6 +5490,7 @@ Agent_Run(userGoal) {
         else
             rawJson := WebView_AskAI(sysPrompt, "")
         g_LastMs := A_TickCount - tStart
+        DebugLog("AI returned after " . g_LastMs . "ms, abort=" . g_Abort . ": " . SubStr(rawJson, 1, 200))
 
         g_PartialInFlight := false   ; the AI answered: the next partial may be sent
         if (g_Abort)
