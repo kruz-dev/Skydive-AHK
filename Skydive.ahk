@@ -277,23 +277,12 @@ EditSel_Hook(h) {
 }
 
 EditSel_Proc(hwnd, msg, wParam, lParam) {
-    global g_EditOldProc, g_CaretOn, g_EditBatchPaint
-    if (msg = 0x000F) {   ; WM_PAINT: we draw text, selection and caret ourselves
-        if (g_EditBatchPaint) {
-            DllCall("ValidateRect", "Ptr", hwnd, "Ptr", 0)
-            return 0
-        }
-        EditSel_Draw(hwnd)
-        return 0
-    }
-    if (msg = 0x0014)     ; WM_ERASEBKGND
-        return 1
+    global g_EditOldProc, g_CaretOn
     if (msg = 0x0113 && wParam = 77) {   ; caret blink
         g_CaretOn := !g_CaretOn
-        DllCall("InvalidateRect", "Ptr", hwnd, "Ptr", 0, "Int", 0)
+        Chat_Redraw()
         return 0
     }
-    ; the mouse must not move the caret/selection: typing always appends at the end
     if (msg = 0x0201 || msg = 0x0203) {
         DllCall("SetFocus", "Ptr", hwnd)
         return 0
@@ -301,22 +290,16 @@ EditSel_Proc(hwnd, msg, wParam, lParam) {
     if (msg = 0x0202 || msg = 0x007B || (msg = 0x0200 && (wParam & 1)))
         return 0
     res := DllCall("CallWindowProcW", "Ptr", g_EditOldProc, "Ptr", hwnd, "UInt", msg, "Ptr", wParam, "Ptr", lParam, "Ptr")
-    ; messages after which the native control paints directly: repaint over it at once
-    if (msg = 0x000C || msg = 0x00B1 || msg = 0x00B7 || msg = 0x0007 || msg = 0x0008 || msg = 0x0005
-        || msg = 0x0100 || msg = 0x0201 || msg = 0x0202 || msg = 0x0203 || (msg = 0x0200 && (wParam & 1))
-        || msg = 0x0113 || msg = 0x0115 || msg = 0x020A) {
-        DllCall("InvalidateRect", "Ptr", hwnd, "Ptr", 0, "Int", 0)
-        if (!g_EditBatchPaint)
-            DllCall("UpdateWindow", "Ptr", hwnd)
-    }
-    ; drop the native caret, whichever message (re)created it: we draw the only one
     if (DllCall("GetFocus", "Ptr") = hwnd)
         DllCall("DestroyCaret")
     if (msg = 0x0007) {
         g_CaretOn := true
         DllCall("SetTimer", "Ptr", hwnd, "Ptr", 77, "UInt", 530, "Ptr", 0)
-    } else if (msg = 0x0008)
+        Chat_Redraw()
+    } else if (msg = 0x0008) {
         DllCall("KillTimer", "Ptr", hwnd, "Ptr", 77)
+        Chat_Redraw()
+    }
     return res
 }
 
@@ -351,13 +334,12 @@ EditSel_Draw(hwnd) {
         DllCall("GetTextExtentPoint32W", "Ptr", hdc, "WStr", "A", "Int", 1, "Ptr", &sz)
         lh := NumGet(sz, 4, "Int"), cx := 1, cy := 0
         if (len) {
-            start := DllCall("SendMessageW", "Ptr", hwnd, "UInt", 0x00BB, "Ptr", count - 1, "Ptr", 0)
-            if (start >= len)   ; empty last line after a newline
-                cy := (count - 1 - first) * lh
-            else {
-                pos := DllCall("SendMessageW", "Ptr", hwnd, "UInt", 0x00D6, "Ptr", start, "Ptr", 0)
+            lastLine := Max(0, count - 1)
+            start := DllCall("SendMessageW", "Ptr", hwnd, "UInt", 0x00BB, "Ptr", lastLine, "Ptr", 0)
+            cy := (lastLine - first) * lh
+            if (start < len) {
                 DllCall("GetTextExtentPoint32W", "Ptr", hdc, "Ptr", &txt + start * 2, "Int", len - start, "Ptr", &sz)
-                cx := ((pos << 48) >> 48) + NumGet(sz, 0, "Int"), cy := (pos << 32) >> 48
+                cx := NumGet(sz, 0, "Int")
             }
         }
         DllCall("PatBlt", "Ptr", hdc, "Int", cx, "Int", cy, "Int", 1, "Int", lh, "UInt", 0x42)   ; BLACKNESS
@@ -369,10 +351,21 @@ EditSel_Draw(hwnd) {
 EditSel_Run(hwnd, hdc, pTxt, from, to, selected) {
     if (from >= to)
         return
-    pos := DllCall("SendMessageW", "Ptr", hwnd, "UInt", 0x00D6, "Ptr", from, "Ptr", 0)   ; EM_POSFROMCHAR
+    lineIdx := DllCall("SendMessageW", "Ptr", hwnd, "UInt", 0x00C9, "Ptr", from, "Ptr", 0)   ; EM_LINEFROMCHAR
+    lineStart := DllCall("SendMessageW", "Ptr", hwnd, "UInt", 0x00BB, "Ptr", lineIdx, "Ptr", 0)
+    first := DllCall("SendMessageW", "Ptr", hwnd, "UInt", 0x00CE, "Ptr", 0, "Ptr", 0)
+    VarSetCapacity(sz, 8, 0)
+    DllCall("GetTextExtentPoint32W", "Ptr", hdc, "WStr", "A", "Int", 1, "Ptr", &sz)
+    lh := NumGet(sz, 4, "Int")
+    rx := 0
+    if (from > lineStart) {
+        DllCall("GetTextExtentPoint32W", "Ptr", hdc, "Ptr", pTxt + lineStart * 2, "Int", from - lineStart, "Ptr", &sz)
+        rx := NumGet(sz, 0, "Int")
+    }
+    ry := (lineIdx - first) * lh
     DllCall("SetTextColor", "Ptr", hdc, "UInt", selected ? 0xFFFFFF : 0x37291F)   ; BGR of #1F2937
     DllCall("SetBkColor", "Ptr", hdc, "UInt", selected ? 0x2A2727 : 0xFCFAF8)
-    DllCall("ExtTextOutW", "Ptr", hdc, "Int", (pos << 48) >> 48, "Int", (pos << 32) >> 48, "UInt", 0, "Ptr", 0, "Ptr", pTxt + from * 2, "UInt", to - from, "Ptr", 0)
+    DllCall("ExtTextOutW", "Ptr", hdc, "Int", rx, "Int", ry, "UInt", 0, "Ptr", 0, "Ptr", pTxt + from * 2, "UInt", to - from, "Ptr", 0)
 }
 
 Skydive_IsOwn(h) {
@@ -392,12 +385,12 @@ UI_InitCmdBar() {
     Gui, Cmd:New, +AlwaysOnTop -Caption +ToolWindow +OwnerCmdBg +E0x08000000 +HwndhCmd
     Gui, Cmd:Color, F8FAFC, F8FAFC
     Gui, Cmd:Font, s11.5 c1F2937, Segoe UI
-    Gui, Cmd:Add, Edit, x18 y9 w100 h24 -E0x200 -VScroll Multi ReadOnly +0x100 BackgroundF8FAFC gUI_CmdInputChanged vCmdInput HwndhCmdEdit,
+    Gui, Cmd:Add, Edit, x18 y9 w100 h24 -E0x200 -VScroll Multi ReadOnly +0x100 BackgroundF8FAFC vCmdInput HwndhCmdEdit,
     DllCall("SendMessage", "Ptr", hCmdEdit, "UInt", 0x00D3, "Ptr", 1, "Ptr", 0)   ; EM_SETMARGINS: zero left margin so caret sits flush at x=18
     Gui, Cmd:Show, w136 h42 Hide
-    WinSet, TransColor, F8FAFC, ahk_id %hCmd%
+    WinSet, Transparent, 0, ahk_id %hCmd%
     UI_CmdLayout(136, 42, false)
-    EditSel_Hook(hCmdEdit)   ; dark selection highlight
+    EditSel_Hook(hCmdEdit)
     UI_ExcludeFromCapture(hCmdBg)
     SetTimer, UI_SyncPillCapture, 100
     Settings_Load()
@@ -2470,18 +2463,82 @@ UI_RenderCmdBg(x, y, w, h) {
     Gdip_DrawRoundedRectangle(pGraphics, pRim, 1.5, 1.5, w - 3, h - 3, r - 1)
     Gdip_DeletePen(pRim)
 
-    ; placeholder / ghost text (x=15 compensates for GDI+ string padding so caret sits cleanly before "C")
+    global g_GhostOff, g_SelAll, g_CaretOn, hCmdEdit
+    fPx := 11.5 * A_ScreenDPI / 72.0
+    textOff := g_GhostOff + 0
+    tx := 18 + textOff
+    tw := Max(10, w - 58 - textOff)
+    boxY := 9, boxH := Max(18, h - 18)
+
+    ; ghost text from Execute-as-you-type
     if (g_Ghost != "") {
-        ga := Round(200 * Max(0, 1 - (A_TickCount - g_GhostT) / 260))
-        Gdip_DrawText(pGraphics, g_Ghost, 15, 0, w - 58, h, "Segoe UI", 11.5, (ga << 24) | 0x1F2937)
-    } else if (g_Buf = "") {
-        ph := g_Loading ? "Loading…" : "Control computer"
-        Gdip_DrawText(pGraphics, ph, 17, 0, w - 60, h, "Segoe UI", 11.5, 0xFF6B7280)
-    } else if (g_Buf != "" && SubStr("/settings", 1, StrLen(g_Buf)) = Format("{:L}", g_Buf)) {
-        rem := SubStr("/settings", StrLen(g_Buf) + 1)
-        offX := UI_MeasureEditTextW(g_Buf)
-        Gdip_DrawText(pGraphics, rem, 15 + offX, 0, w - 58 - offX, h, "Segoe UI", 11.5, 0x886B7280)
+        ga := Round(200 * Max(0, 1 - (A_TickCount - g_GhostT) / 450))
+        if (ga > 0)
+            Gdip_DrawTextExact(pGraphics, g_Ghost, 18, 0, w - 58, h, "Segoe UI", fPx, (ga << 24) | 0x1F2937)
     }
+
+    ; placeholder when empty
+    if (g_Buf = "" && g_Ghost = "") {
+        ph := g_Loading ? "Loading…" : "Control computer"
+        Gdip_DrawTextExact(pGraphics, ph, 18, 0, w - 60, h, "Segoe UI", fPx, 0xFF6B7280)
+    }
+
+    ; clip all typed text, selection, and caret to the inner text field
+    DllCall("gdiplus\GdipSetClipRect", "Ptr", pGraphics, "Float", tx - 4, "Float", 5.0, "Float", tw + 8, "Float", h - 10.0, "Int", 0)
+
+    lineH := 19.0
+    vLines := Gdip_WrapLines(pGraphics, g_Buf, "Segoe UI", fPx, tw)
+    totalLines := vLines.Length()
+    visLines := Max(1, Min(6, Round((h - 18) / lineH)))
+    scrollLines := Max(0, totalLines - visLines)
+    shownCount := Min(totalLines, visLines)
+    topPad := (shownCount <= 1) ? ((h - lineH) / 2.0) : ((h - shownCount * lineH) / 2.0)
+    startY := topPad - scrollLines * lineH
+
+    if (g_Buf != "") {
+        isSel := (g_SelAll && !g_Paused)
+        if (isSel)
+            pSel := Gdip_BrushCreateSolid(0xFF27272A)
+        for idx, lnObj in vLines {
+            ly := startY + (idx - 1) * lineH
+            if (ly + lineH < 5 || ly > h - 5)
+                continue
+            if (isSel && lnObj.w > 0)
+                Gdip_FillRoundedRectangle(pGraphics, pSel, tx - 3, ly, Min(tw + 6, lnObj.w + 6), lineH, 5)
+            if (lnObj.txt != "")
+                Gdip_DrawTextExact(pGraphics, lnObj.txt, tx, ly, tw + 20, lineH, "Segoe UI", fPx, isSel ? 0xFFFFFFFF : 0xFF1F2937, 1)
+        }
+        if (isSel)
+            Gdip_DeleteBrush(pSel)
+
+        if (totalLines = 1 && SubStr("/settings", 1, StrLen(g_Buf)) = Format("{:L}", g_Buf)) {
+            rem := SubStr("/settings", StrLen(g_Buf) + 1)
+            bufW := vLines[1].w
+            Gdip_DrawTextExact(pGraphics, rem, tx + bufW, startY, Max(1, tw - bufW), lineH, "Segoe UI", fPx, 0x886B7280, 1)
+        }
+    }
+
+    ; blinking caret at the end of the last visual line (or at start when empty)
+    if (g_CaretOn && !g_SelAll && !g_Paused && DllCall("GetFocus", "Ptr") = hCmdEdit) {
+        lastIdx := Max(1, totalLines)
+        lastW := totalLines ? vLines[lastIdx].w : 0
+        cyCaret := startY + (lastIdx - 1) * lineH
+        ; if the last line fills tw completely, scroll horizontally by the overflow so the caret stays visible
+        hShift := (lastW > tw - 2) ? (lastW - (tw - 2)) : 0
+        if (hShift > 0 && totalLines > 0) {
+            ; redraw the last line shifted left so horizontal typing past width scrolls smoothly
+            pMask := Gdip_BrushCreateSolid(0xF7F8FAFC)
+            DllCall("gdiplus\GdipFillRectangle", "Ptr", pGraphics, "Ptr", pMask, "Float", tx - 3, "Float", cyCaret, "Float", tw + 6, "Float", lineH)
+            Gdip_DeleteBrush(pMask)
+            Gdip_DrawTextExact(pGraphics, vLines[lastIdx].txt, tx - hShift, cyCaret, lastW + 20, lineH, "Segoe UI", fPx, 0xFF1F2937, 1)
+        }
+        cxCaret := Min(tx + lastW - hShift, tx + tw - 2)
+        pCar := Gdip_BrushCreateSolid(0xFF111827)
+        DllCall("gdiplus\GdipFillRectangle", "Ptr", pGraphics, "Ptr", pCar, "Float", cxCaret, "Float", cyCaret, "Float", 1.3, "Float", lineH)
+        Gdip_DeleteBrush(pCar)
+    }
+
+    DllCall("gdiplus\GdipResetClip", "Ptr", pGraphics)
 
     ; right icon: clickable mic when empty, crisp vector upward-arrow Send button when text is typed
     cx := w - 21, cy := h / 2.0
@@ -2526,11 +2583,10 @@ UI_MeasureEditTextW(str) {
 }
 
 UI_CmdApplyAlpha(a) {
-    global hCmdBg, hCmd, g_CmdBgHdc, g_CmdX, g_CmdY, g_CmdW, g_CmdH
+    global hCmdBg, g_CmdBgHdc, g_CmdX, g_CmdY, g_CmdW, g_CmdH
     if (!g_CmdBgHdc)
         return
     UpdateLayeredWindow(hCmdBg, g_CmdBgHdc, g_CmdX, g_CmdY, g_CmdW, g_CmdH, a)
-    WinSet, TransColor, F8FAFC %a%, ahk_id %hCmd%
 }
 
 UI_CmdFadeTo(target, dur) {
@@ -2589,7 +2645,7 @@ UI_ShowCmdBar() {
     wasHidden := (g_CmdAlpha <= 0)
     if (wasHidden) {
         g_CmdW := 136, g_CmdH := 42
-        WinSet, TransColor, F8FAFC, ahk_id %hCmd%
+        WinSet, Transparent, 0, ahk_id %hCmd%
     }
     if (g_CmdClear) {
         g_CmdClear := false
@@ -2722,12 +2778,14 @@ UI_CmdInsertNewline() {
 }
 
 UI_CmdResize() {
-    global hCmdEdit, g_CmdW, g_CmdH, g_CmdOpen, g_CmdAlpha, CmdInput
-    GuiControlGet, txt, Cmd:, CmdInput
-    cpl := Max(10, Floor((g_CmdW - 60) / 6.3))
-    lines := 0
-    Loop, Parse, txt, `n, `r
-        lines += Max(1, Ceil(StrLen(A_LoopField) / cpl))
+    global g_Buf, g_CmdW, g_CmdH, g_CmdOpen, g_CmdAlpha, g_GhostOff
+    fPx := 11.5 * A_ScreenDPI / 72.0
+    tw := Max(10, g_CmdW - 58 - (g_GhostOff + 0))
+    hdc := DllCall("CreateCompatibleDC", "Ptr", 0, "Ptr")
+    Gdip_GraphicsFromHDC(hdc, pG)
+    lines := Gdip_WrapLines(pG, g_Buf, "Segoe UI", fPx, tw).Length()
+    Gdip_DeleteGraphics(pG)
+    DllCall("DeleteDC", "Ptr", hdc)
     if (lines > 6)
         lines := 6
     if (lines < 1)
@@ -2735,8 +2793,6 @@ UI_CmdResize() {
     newH := 42 + (lines - 1) * 19
     if (newH != g_CmdH)
         UI_CmdLayout(g_CmdW, newH, g_CmdOpen || g_CmdAlpha > 0)
-    SendMessage, 0x00B6, 0, 100000,, ahk_id %hCmdEdit%   ; EM_LINESCROLL to the bottom before following the caret
-    SendMessage, 0x00B7, 0, 0,, ahk_id %hCmdEdit%
 }
 
 ; Docks the bar directly under the orb and lays out both windows + the capsule.
@@ -6833,6 +6889,94 @@ Gdip_DrawText(pGraphics, text, x, y, w, h, fontName := "Segoe UI", fontSize := 1
     DllCall("gdiplus\GdipDeleteFontFamily", "Ptr", pFam)
 }
 
+Gdip_DrawTextExact(pGraphics, text, x, y, w, h, fontName, fontPx, argb, vAlign := 1) {
+    pFam := 0, pFont := 0, pGen := 0, pFmt := 0
+    DllCall("gdiplus\GdipCreateFontFamilyFromName", "WStr", fontName, "Ptr", 0, "Ptr*", pFam)
+    DllCall("gdiplus\GdipCreateFont", "Ptr", pFam, "Float", fontPx, "Int", 0, "Int", 2, "Ptr*", pFont)   ; UnitPixel = 2
+    DllCall("gdiplus\GdipStringFormatGetGenericTypographic", "Ptr*", pGen)
+    DllCall("gdiplus\GdipCloneStringFormat", "Ptr", pGen, "Ptr*", pFmt)
+    DllCall("gdiplus\GdipSetStringFormatFlags", "Ptr", pFmt, "Int", 0x0004 | 0x0800 | 0x1000)   ; NoFitBlackBox | MeasureTrailingSpaces | NoWrap
+    DllCall("gdiplus\GdipSetStringFormatAlign", "Ptr", pFmt, "Int", 0)
+    DllCall("gdiplus\GdipSetStringFormatLineAlign", "Ptr", pFmt, "Int", vAlign)
+    pBrush := Gdip_BrushCreateSolid(argb)
+    VarSetCapacity(rc, 16, 0)
+    NumPut(x, rc, 0, "Float"), NumPut(y, rc, 4, "Float")
+    NumPut(w, rc, 8, "Float"), NumPut(h, rc, 12, "Float")
+    DllCall("gdiplus\GdipDrawString", "Ptr", pGraphics, "WStr", text, "Int", -1, "Ptr", pFont, "Ptr", &rc, "Ptr", pFmt, "Ptr", pBrush)
+    Gdip_DeleteBrush(pBrush)
+    DllCall("gdiplus\GdipDeleteStringFormat", "Ptr", pFmt)
+    DllCall("gdiplus\GdipDeleteStringFormat", "Ptr", pGen)
+    DllCall("gdiplus\GdipDeleteFont", "Ptr", pFont)
+    DllCall("gdiplus\GdipDeleteFontFamily", "Ptr", pFam)
+}
+
+; Splits text on explicit newlines and wraps each line to maxW, returning [{txt, w}, ...].
+Gdip_WrapLines(pGraphics, text, fontName, fontPx, maxW) {
+    out := []
+    if (text = "")
+        return out
+    rawLines := StrSplit(StrReplace(text, "`r"), "`n")
+    for _, raw in rawLines {
+        if (raw = "") {
+            out.Push({txt: "", w: 0})
+            continue
+        }
+        cur := ""
+        curW := 0
+        words := RegExMatch(raw, "\s") ? StrSplit(raw, " ") : [raw]
+        for wIdx, word in words {
+            piece := (wIdx > 1 ? " " : "") . word
+            test := cur . piece
+            tw := Gdip_MeasureTextExact(pGraphics, test, fontName, fontPx)
+            if (tw <= maxW || cur = "") {
+                if (tw <= maxW) {
+                    cur := test, curW := tw
+                } else {
+                    ; single word wider than maxW: break by character so long unbroken strings wrap/scroll cleanly
+                    Loop, Parse, piece
+                    {
+                        cTest := cur . A_LoopField
+                        cw := Gdip_MeasureTextExact(pGraphics, cTest, fontName, fontPx)
+                        if (cw > maxW && cur != "") {
+                            out.Push({txt: cur, w: curW})
+                            cur := A_LoopField
+                            curW := Gdip_MeasureTextExact(pGraphics, cur, fontName, fontPx)
+                        } else {
+                            cur := cTest, curW := cw
+                        }
+                    }
+                }
+            } else {
+                out.Push({txt: cur, w: curW})
+                cur := word
+                curW := Gdip_MeasureTextExact(pGraphics, cur, fontName, fontPx)
+            }
+        }
+        out.Push({txt: cur, w: curW})
+    }
+    return out
+}
+
+Gdip_MeasureTextExact(pGraphics, text, fontName, fontPx) {
+    if (text = "")
+        return 0
+    pFam := 0, pFont := 0, pGen := 0, pFmt := 0
+    DllCall("gdiplus\GdipCreateFontFamilyFromName", "WStr", fontName, "Ptr", 0, "Ptr*", pFam)
+    DllCall("gdiplus\GdipCreateFont", "Ptr", pFam, "Float", fontPx, "Int", 0, "Int", 2, "Ptr*", pFont)
+    DllCall("gdiplus\GdipStringFormatGetGenericTypographic", "Ptr*", pGen)
+    DllCall("gdiplus\GdipCloneStringFormat", "Ptr", pGen, "Ptr*", pFmt)
+    DllCall("gdiplus\GdipSetStringFormatFlags", "Ptr", pFmt, "Int", 0x0004 | 0x0800 | 0x1000)   ; NoFitBlackBox | MeasureTrailingSpaces | NoWrap
+    VarSetCapacity(lay, 16, 0), VarSetCapacity(out, 16, 0)
+    NumPut(4000, lay, 8, "Float"), NumPut(200, lay, 12, "Float")
+    DllCall("gdiplus\GdipMeasureString", "Ptr", pGraphics, "WStr", text, "Int", -1, "Ptr", pFont, "Ptr", &lay, "Ptr", pFmt, "Ptr", &out, "Int*", 0, "Int*", 0)
+    w := NumGet(out, 8, "Float")
+    DllCall("gdiplus\GdipDeleteStringFormat", "Ptr", pFmt)
+    DllCall("gdiplus\GdipDeleteStringFormat", "Ptr", pGen)
+    DllCall("gdiplus\GdipDeleteFont", "Ptr", pFont)
+    DllCall("gdiplus\GdipDeleteFontFamily", "Ptr", pFam)
+    return w
+}
+
 Gdip_BitmapToJpegBase64(pBitmap, quality := 50) {
     ; JPEG CLSID {557CF401-1A04-11D3-9A73-0000F81EF32E}
     VarSetCapacity(clsidJpeg, 16, 0)
@@ -7165,21 +7309,13 @@ Chat_Pause(pause) {
 }
 
 Chat_Show() {
-    global g_Buf, hCmdEdit, g_SelAll, g_EditBatchPaint
-    g_EditBatchPaint := true
-    DllCall("SendMessageW", "Ptr", hCmdEdit, "UInt", 0x000B, "Ptr", 0, "Ptr", 0)   ; WM_SETREDRAW: batch the edit control's paints
+    global g_Buf, hCmdEdit, g_SelAll, g_CaretOn
     GuiControl, Cmd:, CmdInput, %g_Buf%
     pos := DllCall("GetWindowTextLengthW", "Ptr", hCmdEdit)
-    global g_CaretOn := true
-    ; EM_SETSEL: put the caret at the end (or select all) after the text swap
-    DllCall("SendMessage", "Ptr", hCmdEdit, "UInt", 0x00B1, "Ptr", g_SelAll ? 0 : pos, "Ptr", g_SelAll ? -1 : pos)
+    g_CaretOn := true
+    DllCall("SendMessageW", "Ptr", hCmdEdit, "UInt", 0x00B1, "Ptr", g_SelAll ? 0 : pos, "Ptr", g_SelAll ? -1 : pos)
     UI_CmdResize()
-    Cmd_Wipe()
     Chat_Redraw()
-    DllCall("SendMessageW", "Ptr", hCmdEdit, "UInt", 0x000B, "Ptr", 1, "Ptr", 0)
-    g_EditBatchPaint := false
-    DllCall("InvalidateRect", "Ptr", hCmdEdit, "Ptr", 0, "Int", 0)
-    DllCall("UpdateWindow", "Ptr", hCmdEdit)
 }
 
 ; erase and repaint the whole text window and its field (no stale carets)
@@ -7280,6 +7416,7 @@ Chat_Type(ch) {
         if (g_Buf = "")
             return
         g_Undo := g_Buf
+        wasSelAll := g_SelAll
         if (g_SelAll)
             g_Buf := "", g_SelAll := false, g_SentLen := 0
         else if (code = 127)
@@ -7289,7 +7426,10 @@ Chat_Type(ch) {
             g_Buf := SubStr(g_Buf, 1, (last >= 0xDC00 && last <= 0xDFFF) ? -2 : -1)
         }
         g_Hold := true, g_KeyTick := A_TickCount
-        Chat_ShowCoalesced()
+        if (wasSelAll || g_Buf = "")
+            Chat_Show()
+        else
+            Chat_ShowCoalesced()
     } else if (code = 10 || code = 13) {
         if (!GetKeyState("Shift", "P")) {
             Chat_Flush()
@@ -8084,9 +8224,9 @@ Chat_Flush(final := true) {
     }
     g_ShowPending := false
     SetTimer, Chat_ShowFlush, Off
-    Chat_Show()
     if (final)
-        WinSet, TransColor, 0A0A0D 255, ahk_id %hCmd%
+        WinSet, TransColor, F8FAFC 255, ahk_id %hCmd%
+    Chat_Show()
     if (RegExMatch(part, "i)^stop[.!]*$")) {
         Agent_Stop("Stopped")
     } else if (g_AgentBusy) {
@@ -8118,15 +8258,8 @@ Ghost_Start(text) {
 }
 
 Ghost_Place(px) {
-    global g_CmdW
-    global hCmdEdit
-    ; only slide the field: narrowing it re-wrapped new text and scrolled it out of view
-    off := Min(Round(px * 96 / A_ScreenDPI), (g_CmdW - 60) // 2)
-    x := 18 + off, w := g_CmdW - 60
-    GuiControl, Cmd:MoveDraw, CmdInput, x%x% w%w%
-    SendMessage, 0x00B6, 0, -1000,, ahk_id %hCmdEdit%   ; EM_LINESCROLL to the top,
-    SendMessage, 0x00B7, 0, 0,, ahk_id %hCmdEdit%       ; then keep the typing position visible
-    Cmd_Wipe()
+    global g_CmdW, g_GhostOff
+    g_GhostOff := Min(Round(px * 96 / A_ScreenDPI), (g_CmdW - 60) // 2)
 }
 
 Chat_Drain() {
@@ -8187,12 +8320,12 @@ Pause_Hide:
 return
 
 Ghost_Tick:
-    p := (A_TickCount - g_GhostT) / 420
+    p := (A_TickCount - g_GhostT) / 580
     if (p >= 1) {
         p := 1, g_Ghost := ""
         SetTimer, Ghost_Tick, Off
     }
-    q := Max(0, (p - 0.25) / 0.75)   ; fade first, then glide
+    q := Max(0, (p - 0.35) / 0.65)   ; fade first, then glide
     Ghost_Place(g_GhostW * (1 - q) ** 3)
     Chat_Redraw()
 return
