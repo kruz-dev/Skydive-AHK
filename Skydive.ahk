@@ -1,4 +1,4 @@
-﻿; ============================================================================
+; ============================================================================
 ; Skydive_v48.ahk - Single-file desktop agent for Windows
 ; AutoHotkey v1.1.33+ | Uses Windows components; Web mode needs Microsoft Edge
 ;
@@ -67,6 +67,7 @@ global API_VISION_MODEL := "qwen/qwen3.8-27b"
 global API_BASE_URL       := "https://api.groq.com/openai/v1"
 global g_WebViewMode := true
 global g_Paused := false, g_Partial := false, g_Queue := [], g_Buf := "", g_Hook := "", g_AgentBusy := false, g_Goal := "", g_KeyTick := 0, g_Hold := false, g_PartialInFlight := false
+global g_VoiceOn := false, g_VoiceLevel := 0.0, hVoice := 0
 global g_CaretOn := true
 global g_SelAll := false, g_Undo := "", g_SentGoal := "", g_SentLen := 0
 global g_Ghost := "", g_GhostT := 0, g_GhostW := 0
@@ -355,8 +356,8 @@ EditSel_Run(hwnd, hdc, pTxt, from, to, selected) {
 }
 
 Skydive_IsOwn(h) {
-    global hOrb, hToast, hCmd, hCmdBg, hCursor, hRipple, EDGE_HWND
-    return (h = hOrb || h = hToast || h = hCmd || h = hCmdBg || h = hCursor || h = hRipple || h = EDGE_HWND)
+    global hOrb, hToast, hCmd, hCmdBg, hCursor, hRipple, EDGE_HWND, hVoice
+    return (h = hVoice || h = hOrb || h = hToast || h = hCmd || h = hCmdBg || h = hCursor || h = hRipple || h = EDGE_HWND)
 }
 UI_InitCmdBar() {
     global hCmdBg, hCmd, hCmdEdit, CmdInput, g_CmdW, g_CmdH, g_CmdMorphDur, g_AutoFlush
@@ -503,6 +504,7 @@ return
 App_Cleanup() {
     global g_pToken, g_pWalker, g_pUIA, EDGE_HWND, OCR_PID, PS_PID, g_pUCache, g_pUCond, g_SrTurnedOn, g_RealCursorHidden
     SetTimer, UI_Tick, Off
+    Voice_Stop()
     if (g_RealCursorHidden)
         Cursor_RestoreReal()   ; never leave the real cursor hidden
     if (PS_PID)
@@ -550,7 +552,8 @@ UI_InitOrb() {
 
 UI_RenderOrb() {
     global hOrb, g_OrbX, g_OrbY, g_OrbSize, g_AgentState, g_OrbHdc, g_OrbBmp, g_OrbG
-    global g_OrbHover, g_OrbPress, g_OrbClickTick, g_OrbPressUntil, g_CursorVisible
+    global g_OrbHover, g_OrbPress, g_OrbClickTick, g_OrbPressUntil, g_CursorVisible, g_VoiceOn, g_VoiceLevel, g_Running
+    static vl := 0.0
     static lastFr := 0, lastState := "", lastClick := 0, popStart := 0, inRender := false
     static hv := 0.0, pr := 0.0, wTh := 0.0, wAct := 0.0, rot := 0.0, bPh := 0.0, mPh := 0.0, iPh := 0.0, sx := 1.0, sv := 0.0, sw := 0.0, cGhost := 0.0
     static lastHov := -1, lastPrs := -1, lastCurVis := -1
@@ -588,18 +591,22 @@ UI_RenderOrb() {
     wAct += ((st = "acting") - wAct) * k
     hv += ((g_OrbHover ? 1.0 : 0.0) - hv) * (1 - Exp(-fdt * 12))
     cGhost += ((g_CursorVisible ? 1.0 : 0.0) - cGhost) * (1 - Exp(-fdt * 14))
+    lvT := (g_VoiceOn && !g_Running) ? g_VoiceLevel : 0.0
+    vl += (lvT - vl) * (1 - Exp(-fdt * (lvT > vl ? 22 : 8)))   ; fast attack, soft release
     ; hold the press shrink for a minimum time so a fast click still visibly squashes the orb
     if (g_OrbPress)
         g_OrbPressUntil := now + 90
     prTarget := (g_OrbPress || now < g_OrbPressUntil) ? 1.0 : 0.0
     pr += (prTarget - pr) * (1 - Exp(-fdt * 24))
     rot := (wTh + wAct > 0.05) ? Mod(rot + fdt * 0.35 * (wTh + wAct), 1.0471976) : rot * (1 - k)   ; slow puff rotation while working
+    if (g_VoiceOn && !g_Running)
+        rot := 0.0   ; listening: outer cloud never spins
     bPh += fdt * (1.6 + 2.4 * (wTh + wAct))
     mPh += fdt * (1.2 + 3.0 * (wTh + wAct))
     sv += (-196 * (sx - 1) - 28 * sv) * fdt   ; critically damped spring (omega 14)
     sx += sv * fdt
     iPh += fdt * 6.2831853 / 3.5   ; 3.5s idle cycle
-    sw += fdt * (0.5 + 2.6 * (wTh + wAct))   ; internal swirl
+    sw += fdt * (0.5 + 2.6 * (wTh + wAct) + 5.0 * vl)   ; internal swirl
     idle := Max(0, 1 - wTh - wAct)   ; busy states share one motion
     cx := s / 2.0, cy := s / 2.0   ; no vertical bob; breathing and swirl only
     R := 37.0 * sx * (1 + 0.02 * Sin(iPh) * idle) * (1 + 0.05 * hv) * (1 - 0.08 * pr)   ; breathing only in idle; hover grows 5%, press shrinks 8%
@@ -632,8 +639,8 @@ UI_RenderOrb() {
     DllCall("gdiplus\GdipAddPathPolygon", "Ptr", path, "Ptr", &pts, "Int", n)
     DllCall("gdiplus\GdipCreatePathGradientFromPath", "Ptr", path, "Ptr*", br)
     VarSetCapacity(col, 20, 0), VarSetCapacity(pos, 20, 0)
-    cols := [0xE6B4E4FF, 0xFFF2FFFF, 0xFFC4F6FF, 0xFF62D2FC, 0xFF45B4F8]
-    for i, p in [0.0, 0.08, 0.22, 0.48, 1.0] {
+    cols := [0xE6C8EAFF, 0xFFD8F5FF, 0xFFA6E4FC, 0xFF6DCAF9, 0xFF55A8F4]
+    for i, p in [0.0, 0.08, 0.2, 0.46, 1.0] {
         NumPut(cols[i], col, (i - 1) * 4, "UInt")
         NumPut(p, pos, (i - 1) * 4, "Float")
     }
@@ -644,9 +651,9 @@ UI_RenderOrb() {
     ; drifting light pockets, clipped to the cloud; orbit tightens while thinking
     DllCall("gdiplus\GdipSetClipPath", "Ptr", pG, "Ptr", path, "Int", 1)
     ; pale left, cyan top-right, violet-blue bottom
-    for i, c in [[0xA0E8FFFF, -0.48, -0.08, 0.42], [0x9040DCFF, 0.22, -0.32, 0.50], [0xB03A55E0, 0.04, 0.42, 0.45]] {
+    for i, c in [[0x90D8F8FF, -0.48, -0.12, 0.52], [0xD062DCF8, 0.18, -0.34, 0.74], [0xB03E72E6, 0.06, 0.34, 0.66]] {
         a := sw * (1 + 0.23 * i) + i * 2.1
-        d := R * (0.04 + 0.1 * wTh), br2 := R * c[4] * (1 + 0.06 * Sin(sw * 1.7 + i))
+        d := R * (0.04 + 0.1 * wTh + 0.22 * vl), br2 := R * c[4] * (1 + 0.06 * Sin(sw * 1.7 + i) + 0.65 * vl)
         bx := cx + c[2] * R * (1 - 0.4 * wTh) + d * Cos(a), by := cy + c[3] * R * (1 - 0.4 * wTh) + d * Sin(a)
         blob := 0, bb := 0, cnt := 1
         DllCall("gdiplus\GdipCreatePath", "Int", 0, "Ptr*", blob)
@@ -658,10 +665,15 @@ UI_RenderOrb() {
         Gdip_DeleteBrush(bb)
         DllCall("gdiplus\GdipDeletePath", "Ptr", blob)
     }
+    ; glass rim: soft stacked strokes (clipped to the cloud), bright crest, thin blue edge
+    Loop, 12 {
+        k2 := A_Index - 1
+        c := k2 < 10 ? ((10 + 2 * k2) << 24) | 0xFFFFFF : (k2 = 10 ? 0x80FFFFFF : 0xA06CAAE0)
+        pn := Gdip_CreatePen(c, k2 < 10 ? 12 - k2 * 0.9 : (k2 = 10 ? 3 : 1.1))
+        DllCall("gdiplus\GdipDrawPath", "Ptr", pG, "Ptr", pn, "Ptr", path)
+        Gdip_DeletePen(pn)
+    }
     DllCall("gdiplus\GdipResetClip", "Ptr", pG)
-    pn := Gdip_CreatePen(0x905C86BC, 1.2)
-    DllCall("gdiplus\GdipDrawPath", "Ptr", pG, "Ptr", pn, "Ptr", path)
-    Gdip_DeletePen(pn)
     DllCall("gdiplus\GdipDeletePath", "Ptr", path)
 
     ; rounded navy pointer (composited as a single layer so stroke + fill never overlap when ghosted)
@@ -675,7 +687,7 @@ UI_RenderOrb() {
     }
     Gdip_GraphicsClear(ptrG, 0x00000000)
     gx := cx, gy := cy
-    g := R
+    g := R * (1 + 0.14 * vl)
     VarSetCapacity(tri, 32, 0)
     for i, v in [-0.21, -0.21, 0.23, -0.05, 0.01, 0.02, -0.06, 0.26]   ; corner, tip, notch, tail
         NumPut((Mod(i, 2) ? gx : gy) + v * g, tri, (i - 1) * 4, "Float")
@@ -2627,7 +2639,7 @@ UI_Tick:
         g_TkBoostUntil := tkNow + 900
     }
     UI_OrbHoverStep()
-    if (tkNow - g_LastOrbFrame >= ((g_AgentState != "idle" || tkNow < g_TkBoostUntil) ? 16 : 33)) {
+    if (tkNow - g_LastOrbFrame >= ((g_AgentState != "idle" || g_VoiceOn || tkNow < g_TkBoostUntil) ? 16 : 33)) {
         g_LastOrbFrame := tkNow
         UI_RenderOrb()
     }
@@ -6636,7 +6648,7 @@ Chat_Click() {
     inside := (mx >= g_CmdX && mx < g_CmdX + g_CmdW && my >= g_CmdY && my < g_CmdY + g_CmdH)
     if (inside && mx >= g_CmdX + g_CmdW - 34) {
         if (Trim(g_Buf) = "")
-            UI_ShowMicPopover("Voice input coming soon", 2500)
+            Voice_Start()
         else
             Chat_Flush(true)
         return
@@ -7758,4 +7770,210 @@ Agent_Sleep(ms) {
         UI_PumpTick()
         Sleep, 10
     }
+}
+
+; ============================== VOICE MODE ==================================
+Voice_Start() {
+    global
+    local fmt, i, hs
+    if (g_VoiceOn)
+        return
+    VarSetCapacity(fmt, 18, 0)
+    NumPut(1, fmt, 0, "UShort"), NumPut(1, fmt, 2, "UShort"), NumPut(16000, fmt, 4, "UInt")
+    NumPut(32000, fmt, 8, "UInt"), NumPut(2, fmt, 12, "UShort"), NumPut(16, fmt, 14, "UShort")
+    g_WaveIn := 0
+    if DllCall("winmm\waveInOpen", "Ptr*", g_WaveIn, "UInt", 0xFFFFFFFF, "Ptr", &fmt, "Ptr", 0, "Ptr", 0, "UInt", 0) {
+        UI_ShowMicPopover("No microphone available", 3000)
+        return
+    }
+    hs := A_PtrSize = 8 ? 48 : 32
+    Loop, 8 {
+        i := A_Index - 1
+        VarSetCapacity(g_WaveData%i%, 3200, 0), VarSetCapacity(g_WaveHdr%i%, hs, 0)
+        NumPut(&g_WaveData%i%, g_WaveHdr%i%, 0, "Ptr"), NumPut(3200, g_WaveHdr%i%, A_PtrSize, "UInt")
+        DllCall("winmm\waveInPrepareHeader", "Ptr", g_WaveIn, "Ptr", &g_WaveHdr%i%, "UInt", hs)
+        DllCall("winmm\waveInAddBuffer", "Ptr", g_WaveIn, "Ptr", &g_WaveHdr%i%, "UInt", hs)
+    }
+    g_Noise := 150, g_WaveNext := 0, g_VoiceQueue := []
+    try {   ; Windows' built-in offline dictation (SAPI), no window of its own
+        g_Reco := ComObjCreate("SAPI.SpInProcRecognizer")
+        g_Reco.AudioInput := g_Reco.GetAudioInputs().Item(0)
+        g_RecoCtx := g_Reco.CreateRecoContext()
+        g_Grammar := g_RecoCtx.CreateGrammar()
+        g_Grammar.DictationLoad()
+        g_RecoCtx.EventInterests := 16 | 32 | 512   ; final, interim, rejected
+        g_VoiceSent := 0, g_VoiceSentTick := 0
+        ComObjConnect(g_RecoCtx, "Voice_On")
+        g_Grammar.DictationSetState(1)
+    } catch {
+        g_Grammar := "", g_RecoCtx := "", g_Reco := ""
+        DllCall("winmm\\waveInClose", "Ptr", g_WaveIn)
+        UI_ShowMicPopover("Set up Windows speech recognition first", 4000)
+        return
+    }
+    if (!hVoice) {
+        Gui, Voice:New, +AlwaysOnTop -Caption +ToolWindow -DPIScale +E0x80000 +E0x08000000 +HwndhVoice
+        UI_ExcludeFromCapture(hVoice)
+        OnMessage(0x201, Func("Voice_Down"), -1)
+    }
+    g_VoiceOn := true
+    DllCall("winmm\waveInStart", "Ptr", g_WaveIn)
+    UI_HideCmdBar()
+    Voice_Draw()
+    SetTimer, Voice_Tick, 40
+}
+
+Voice_Stop() {
+    global
+    local i, hs
+    if (!g_VoiceOn)
+        return
+    g_VoiceOn := false, g_VoiceLevel := 0.0
+    SetTimer, Voice_Tick, Off
+    DllCall("winmm\waveInReset", "Ptr", g_WaveIn)
+    hs := A_PtrSize = 8 ? 48 : 32
+    Loop, 8 {
+        i := A_Index - 1
+        DllCall("winmm\waveInUnprepareHeader", "Ptr", g_WaveIn, "Ptr", &g_WaveHdr%i%, "UInt", hs)
+    }
+    DllCall("winmm\waveInClose", "Ptr", g_WaveIn)
+    try g_Grammar.DictationSetState(0)
+    ComObjConnect(g_RecoCtx)
+    g_Grammar := "", g_RecoCtx := "", g_Reco := "", g_VoiceQueue := []
+    Gui, Voice:Hide
+}
+
+Voice_Down(wParam, lParam, msg, hwnd) {
+    global hVoice
+    if (hwnd != hVoice)
+        return
+    if ((lParam & 0xFFFF) >= 112)   ; stop button
+        Voice_Stop()
+    return 0
+}
+
+Voice_Draw() {
+    global hVoice, g_OrbX, g_OrbY, g_OrbSize
+    w := 156, h := 44
+    hbm := CreateDIBSection(w, h)
+    hdc := DllCall("CreateCompatibleDC", "Ptr", 0, "Ptr")
+    old := DllCall("SelectObject", "Ptr", hdc, "Ptr", hbm, "Ptr")
+    Gdip_GraphicsFromHDC(hdc, g)
+    Gdip_SetSmoothingMode(g, 4)
+    Gdip_SetTextRenderingHint(g, 4)
+    b := Gdip_BrushCreateSolid(0xF7F8FAFC)
+    Gdip_FillRoundedRectangle(g, b, 1, 1, w - 2, h - 2, 21)
+    Gdip_DeleteBrush(b)
+    Gdip_DrawText(g, "Listening", 18, 0, 92, h, "Segoe UI", 12.5, 0xFF111827, false, true)
+    b := Gdip_BrushCreateSolid(0xFF000000)
+    Gdip_FillEllipse(g, b, w - 40, 6, 32, 32)
+    Gdip_DeleteBrush(b)
+    b := Gdip_BrushCreateSolid(0xFFFFFFFF)
+    Gdip_FillRoundedRectangle(g, b, w - 29, 17, 10, 10, 2)
+    Gdip_DeleteBrush(b)
+    Gui, Voice:Show, NA w%w% h%h%
+    UpdateLayeredWindow(hVoice, hdc, g_OrbX + (g_OrbSize - w) // 2, g_OrbY + g_OrbSize - 18, w, h)
+    Gdip_DeleteGraphics(g)
+    DllCall("SelectObject", "Ptr", hdc, "Ptr", old)
+    DllCall("DeleteObject", "Ptr", hbm)
+    DllCall("DeleteDC", "Ptr", hdc)
+}
+
+Voice_Tick:
+    Voice_Poll()
+return
+
+Voice_Poll() {
+    global
+    local i, hs, p, n, sum, v, rms, show, key, item
+    static shown := "", pos := ""
+    hs := A_PtrSize = 8 ? 48 : 32
+    Loop, 8 {
+        i := g_WaveNext
+        if !(NumGet(g_WaveHdr%i%, A_PtrSize = 8 ? 24 : 16, "UInt") & 1)
+            break
+        n := NumGet(g_WaveHdr%i%, A_PtrSize = 8 ? 12 : 8, "UInt"), p := &g_WaveData%i%, sum := 0
+        Loop, % n // 8 {   ; every 4th sample is enough for a level
+            v := NumGet(p + (A_Index - 1) * 8, 0, "Short")
+            sum += v * v
+        }
+        rms := n >= 8 ? Sqrt(sum / (n // 8)) : 0
+        g_VoiceLevel := Min(1.0, Max(0, rms - g_Noise * 1.5) / 4000)
+        if (rms < g_Noise * 3)
+            g_Noise := g_Noise * 0.95 + rms * 0.05
+        DllCall("winmm\waveInAddBuffer", "Ptr", g_WaveIn, "Ptr", &g_WaveHdr%i%, "UInt", hs)
+        g_WaveNext := Mod(i + 1, 8)
+    }
+    while (g_VoiceQueue.Length())
+    {
+        item := g_VoiceQueue.RemoveAt(1)
+        Voice_Submit(item[1], item[2])
+    }
+    if (!g_VoiceOn)
+        return
+    show := !g_Running && !g_CmdOpen && g_AgentState = "idle"
+    key := g_OrbX . "," . g_OrbY
+    if (show && (shown != true || pos != key))
+        Voice_Draw()
+    else if (!show)
+        Gui, Voice:Hide
+    shown := show, pos := key
+}
+
+; SAPI event: only queue here; Voice_Poll submits outside the COM callback
+Voice_OnRecognition(StreamNumber, StreamPosition, RecognitionType, Result) {
+    global g_VoiceQueue, g_VoiceSent
+    info := Result.PhraseInfo
+    if (info.Rule.Confidence >= 0) {   ; drop low-confidence noise
+        words := StrSplit(Trim(info.GetText()), " ")
+        g_VoiceQueue.Push([Voice_Words(words, g_VoiceSent + 1, words.Length()), false])
+    }
+    g_VoiceSent := 0
+}
+
+; interim text: send stable words while the person is still talking
+Voice_OnHypothesis(StreamNumber, StreamPosition, Result) {
+    global g_VoiceQueue, g_VoiceSent, g_VoiceSentTick, g_AutoFlush, g_SetWords
+    if (!g_AutoFlush || A_TickCount - g_VoiceSentTick < 1500)
+        return
+    words := StrSplit(Trim(Result.PhraseInfo.GetText()), " ")
+    stable := words.Length() - 1   ; the newest word is still likely to change
+    if (stable - g_VoiceSent < Max(2, g_SetWords))
+        return
+    g_VoiceQueue.Push([Voice_Words(words, g_VoiceSent + 1, stable), true])
+    g_VoiceSent := stable, g_VoiceSentTick := A_TickCount
+}
+
+Voice_OnFalseRecognition(StreamNumber, StreamPosition, Result) {
+    global g_VoiceSent := 0
+}
+
+Voice_Words(words, from, to) {
+    out := ""
+    Loop, % to - from + 1
+        out .= words[from + A_Index - 1] . " "
+    return Trim(out)
+}
+
+Voice_Submit(text, partial := false) {
+    global g_AgentBusy, g_Goal, g_Queue, g_TargetHwnd, g_Partial
+    g_Partial := partial
+    if (text = "")
+        return
+    if (!partial && RegExMatch(text, "i)^stop[.!]*$")) {
+        Agent_Stop("Stopped")
+        return
+    }
+    if (partial)
+        text .= " (still speaking)"
+    if (g_AgentBusy) {
+        g_Queue.Push(text)
+        return
+    }
+    act := WinExist("A")
+    if (act && !Skydive_IsOwn(act))
+        g_TargetHwnd := act
+    g_AgentBusy := true, g_Goal := text
+    SetTimer, Chat_Run, -10
+    Chat_Collapse()
 }
