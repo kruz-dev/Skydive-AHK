@@ -108,6 +108,7 @@ global g_RulesSent        := false   ; rules/usage already sent in the current C
 global g_MsgSinceRules    := 0       ; messages sent since (and including) the last rules message
 global OCR_PID := 0
 global PS_PID := 0
+global g_PsVisible := false   ; true = ps commands are typed into a visible PowerShell window
 global g_hWs := 0, g_hConn := 0, g_hSess := 0, g_WsUrl := "", g_CdpId := 0
 global g_LastDoChain      := ""
 global g_PsOut            := ""
@@ -3838,8 +3839,11 @@ WebView_StartSession() {
 
 ; FAST_MODE: appended to the rules when sent. Shorter replies, whole tasks in one chain, no extra reads.
 FastRules(t) {
+    global g_PsVisible
     if (t = "")
         return t
+    if (g_PsVisible)
+        t .= "`nVISIBLE POWERSHELL (overrides FAST MODE): always end a ps chain with RS and read the window before DONE:.`n"
     return t . "`nFAST MODE (OVERRIDE): Put the entire task in ONE DO: chain and end with DONE: <3-6 words> after it runs. NEVER append RS or RSV for keys, holds, clicks, games, music, typing, or opening apps. Only use RS when the prompt explicitly asks to read/copy/verify text. No preamble, no explanations. Show the final answer as CARD: auto | <text> (or CARD: x,y | <text> with real screen pixels); unboxed text is not allowed. Point at things with CALLOUT: x1,y1,x2,y2 | <label>.`n"
 }
 
@@ -5098,6 +5102,7 @@ UI_RenderShort(rawIn, isDiffIn) {
 }
 
 Agent_Run(userGoal) {
+    global g_PsVisible
     global g_Running, g_Abort, g_AgentState, g_TargetHwnd, g_StepCount, g_ShowDots
     global g_PrevUITree, g_NoChangeStreak, g_LastBytes, g_LastMs, g_TotalBytes, g_OcrInFlight
 
@@ -5242,7 +5247,7 @@ Agent_Run(userGoal) {
                 . "inv_click|inv_dclick|inv_rclick|inv_hover <visible label> [@x,y]  (scans the screen at run time and fuzzy-matches; use right after open in the SAME chain instead of RS; ONLY for a target NOT on-screen (below the fold): DO: scroll down 6 || inv_click Continue (scroll into view then inv_click in the SAME chain, no RS between)`n"
                 . "xy|dxy|rxy <x> <y>  (click, double, right click at coordinates from OCR (text@x,y), for canvas or unlisted controls)`n"
                 . "type <text>  (\n for line breaks, never a real newline in the DO line)`n"
-                . "key <keys>  (use literal key names and combinations: CTRL+TAB, CTRL+SHIFT+TAB, ALT+F4, CTRL+SHIFT+ESC, WIN+R, CTRL+ALT+DELETE, SHIFT+DELETE, {Enter}, {Tab}, {Right}; never use AHK modifiers ^, !, or #)`n"
+                . "key <keys>  (use literal key names and combinations: CTRL+TAB, CTRL+SHIFT+TAB, ALT+F4, CTRL+SHIFT+ESC, WIN (opens Start), WIN+R, CTRL+ALT+DELETE, SHIFT+DELETE, {Enter}, {Tab}, {Right}; never use AHK modifiers ^, !, or #)`n"
                 . "scroll up|down [ticks] [at x,y], hscroll left|right [ticks] [at x,y]  (at x,y = the pane to scroll; default: current cursor)`n"
                 . "open <app_or_url>, focus <window title>, sleep <ms>`n"
                 . "drag <from> <to>, hover <id|x,y>, mclick <id|x,y>  (drag points are ids or x,y)`n"
@@ -5269,7 +5274,16 @@ Agent_Run(userGoal) {
                 . "heart icon not listed -> DO: RSV   then DO: click 17 || RS`n"
                 . "close notepad -> DO: focus Notepad || key ALT+F4 || sleep 200 || key {Right} || key {Enter} || RS   (that answers Don't save. Use CTRL+S instead of {Right} if the text looks important)`n"
                 . ((!g_WebViewMode && API_KEY != "") ? "look at how fast i type -> Go ahead! I will look at how fast you type.`nDO: sleep 3000 || RSV   (that is only the opening: after the live view arrives, reply DONE: with what you saw, e.g. how much text appeared across the frames)`n" : "")
+                . "open notepad and write hello -> DO: open notepad || type hello || RS`n"
+                . "search youtube for lofi -> DO: open https://www.youtube.com/results?search_query=lofi || RS   (a direct URL beats clicking a search box)`n"
+                . "turn on dark mode -> DO: open ms-settings:colors || RS   (go straight to the settings page, then click the control on the new screen)`n"
+                . "what page am i on -> DO: key CTRL+L || sleep 80 || key CTRL+C || sleep 120 || key {Esc} || getclip`n"
+                . "fill the form -> DO: click 4 || type John Smith || key {Tab} || type john@example.com || RS   (Tab moves between fields; do not submit unless asked)`n"
+                . "click Accept at the bottom of the page -> DO: scroll down 10 || inv_click Accept || RS`n"
+                . "your last click changed nothing -> never repeat it: close a blocking popup with key {Esc}, scroll, or use the keyboard (key {Tab}, key {Enter})`n"
                 . "move in a game -> DO: hold w 500 || hold a 500 || RSV`n"
+            if (g_PsVisible)
+                rulesText := PsVisible_Rules(rulesText)
             ; Unchanged-screen check: same screen as the last read means the last actions had no visible effect
             screenSame := false
             if (wantScreen && !outputOnly) {
@@ -5468,6 +5482,8 @@ Agent_Run(userGoal) {
                     }
                     if (RegExMatch(stepCmd, "i)^(ps(\s|$)|getclip\b)"))
                         wantRead := true
+                    if (g_PsVisible && RegExMatch(stepCmd, "i)^ps(\s|$)"))
+                        sawScreen := true   ; the result is only on screen
                     Cursor_Retake()
                     Agent_ExecDoCmd(stepCmd)
                     if (InStr(g_PsOut, "PS> failed:"))
@@ -5857,9 +5873,61 @@ while ($true) {
     PS_PID := Proc_RunHidden("powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File """ . srv . """")
 }
 
+; Visible mode: paste the command into an on-screen PowerShell window. The model reads the result from the screen.
+Agent_RunPSVisible(psCmd) {
+    global g_PsOut, g_Abort, g_TargetHwnd, g_FocusGraceUntil
+    title := "Skydive PowerShell"
+    g_FocusGraceUntil := A_TickCount + 10000
+    SetTitleMatchMode, 2
+    if (!WinExist(title)) {
+        Run, powershell.exe -NoExit -NoProfile -Command "$Host.UI.RawUI.WindowTitle='%title%'",, UseErrorLevel
+        WinWait, %title%,, 8
+    }
+    WinActivate, %title%
+    WinWaitActive, %title%,, 3
+    if (ErrorLevel) {
+        Agent_Fail("could not focus the PowerShell window")
+        return
+    }
+    g_TargetHwnd := WinExist("A")
+    Agent_Sleep(500)
+    if (g_Abort)
+        return
+    clipSaved := ClipboardAll
+    Clipboard := ""
+    Clipboard := psCmd
+    ClipWait, 1
+    ; never paste or press Enter into another window
+    if (!ErrorLevel && WinActive(title)) {
+        Send, ^v
+        Sleep, 200
+        if (WinActive(title)) {
+            Send, {Enter}
+            if (InStr(psCmd, "`n"))
+                Send, {Enter}   ; closes a pasted multi-line block
+            g_PsOut .= "PS> typed in the visible PowerShell window: read the result on screen`n"
+        }
+    } else
+        Agent_Fail("could not paste into PowerShell")
+    Sleep, 150
+    Clipboard := clipSaved
+    Agent_Sleep(1000)
+}
+
+; Rewrites the ps instructions and examples for visible mode (API and webview).
+PsVisible_Rules(t) {
+    t := RegExReplace(t, "`am)^ps <one-liner>.*$", "ps <one-liner>  (bare, not quoted). Types the command into a VISIBLE PowerShell window and presses Enter. Output is NOT returned as text: end the chain with RS and read it on the screen. If it is still running, use DO: sleep 3000 || RS. ps ALONE pastes the ONE fenced code block in your reply (long or multi-line code, writing files with @' ... '@ here-strings).")
+    t := RegExReplace(t, "`am)^save a note and open it ->.*$", "save a note and open it -> DO: ps || open C:\Users\me\note.txt || RS   (plus one code block: Set-Content -Path C:\Users\me\note.txt -Value 'hello')")
+    t := RegExReplace(t, "`am)^free disk space ->.*$", "free disk space -> DO: ps Get-PSDrive C || RS   then, after reading the window: DONE: C: has 120 GB free")
+    t := StrReplace(t, "A ps or getclip chain without it returns only the output.", "A getclip chain without it returns only the output. A ps chain always needs RS to read the result.")
+    return t
+}
+
 ; Runs one PowerShell command in the persistent worker (no cold process start per command).
 Agent_RunPS(psCmd) {
-    global g_PsOut, g_Abort, PS_PID
+    global g_PsOut, g_Abort, PS_PID, g_PsVisible
+    if (g_PsVisible)
+        return   ; visible mode: the hidden shell is never used for the model
     PS_EnsureServer()
     req := A_Temp . "\skydive_ps.req"
     reqTmp := req . ".tmp"
@@ -6009,7 +6077,7 @@ Agent_ExecDoCmd(cmdStr) {
 }
 
 Agent_ExecDoCmdInner(cmdStr) {
-    global g_UIA_Map, g_Abort, g_ExpMouseX, g_ExpMouseY, g_PsOut, g_PsBlock, g_TargetHwnd, hOrb, hToast, hCmd, hCmdBg
+    global g_UIA_Map, g_Abort, g_ExpMouseX, g_ExpMouseY, g_PsOut, g_PsBlock, g_TargetHwnd, hOrb, hToast, hCmd, hCmdBg, g_PsVisible
     if (g_Abort)
         return
     if (RegExMatch(cmdStr, "i)^inv_(click|dclick|rclick|hover)\s+(.+)$", iv)) {
@@ -6279,7 +6347,10 @@ Agent_ExecDoCmdInner(cmdStr) {
             if ((q1 = Chr(34) || q1 = "'") && SubStr(psCmd, 0) = q1 && !InStr(SubStr(psCmd, 2, StrLen(psCmd) - 2), q1))
                 psCmd := Trim(SubStr(psCmd, 2, StrLen(psCmd) - 2))
         }
-        Agent_RunPS(psCmd)
+        if (g_PsVisible)
+            Agent_RunPSVisible(psCmd)
+        else
+            Agent_RunPS(psCmd)
     } else if (RegExMatch(cmdStr, "i)^sleep\s+(\d+)", m)) {
         ms := m1 + 0
         if (ms > 4000)
@@ -6360,7 +6431,7 @@ Agent_NormalizeLiteralKeyCombos(keys) {
 }
 
 Agent_NormalizeKeys(keys) {
-    static alias := {return: "Enter", escape: "Esc", del: "Delete", bs: "Backspace", pageup: "PgUp", pagedown: "PgDn"}
+    static alias := {return: "Enter", escape: "Esc", del: "Delete", bs: "Backspace", pageup: "PgUp", pagedown: "PgDn", win: "LWin", windows: "LWin"}
     out := "", pos := 1
     keys := Trim(keys)
     while (pos <= StrLen(keys)) {
@@ -7054,13 +7125,13 @@ Settings_Defaults() {
 ; ----- settings window: white panel, black accent, fixed position (layered GDI+) -----
 ; ----- settings window: white panel, black accent, animated toggles (layered GDI+) -----
 Settings_Open() {
-    global SD, API_MODEL, API_KEY, g_WebViewMode, FAST_MODE, g_AutoFlush
+    global SD, API_MODEL, API_KEY, g_WebViewMode, FAST_MODE, g_AutoFlush, g_PsVisible
     global g_SetFrames, g_SetFps, g_SetLive, g_SetWords, g_SetUiaDepth, g_SetUiaCap, g_SetCapIdx
     global g_SetDebug, g_SetReasoningEffort
     static hooked := false
     SD_Close()
-    z := Min(A_ScreenDPI / 96, (A_ScreenHeight - 48) / 780)
-    SD := {z: z, pw: Round(480 * z), ph: Round(780 * z), hover: "", down: "", showKey: false, cur: {}, tgt: {}, fonts: {}, fmts: {}}
+    z := Min(A_ScreenDPI / 96, (A_ScreenHeight - 48) / 814)
+    SD := {z: z, pw: Round(480 * z), ph: Round(814 * z), hover: "", down: "", showKey: false, cur: {}, tgt: {}, fonts: {}, fmts: {}}
     SD.x := (A_ScreenWidth - SD.pw) // 2, SD.y := (A_ScreenHeight - SD.ph) // 2
     SD.hbm := CreateDIBSection(SD.pw, SD.ph)
     SD.dc := DllCall("CreateCompatibleDC", "Ptr", 0, "Ptr")
@@ -7072,7 +7143,7 @@ Settings_Open() {
             effortIdx := A_Index
     SD.v := {web: g_WebViewMode, live: g_SetLive, frames: g_SetFrames, fps: g_SetFps, cap: g_SetCapIdx
         , fast: FAST_MODE, auto: g_AutoFlush, words: g_SetWords, depth: g_SetUiaDepth, max: g_SetUiaCap
-        , debug: g_SetDebug, reasoning: effortIdx}
+        , debug: g_SetDebug, reasoning: effortIdx, psvis: g_PsVisible}
 
     Gui, SDWin:New, -Caption +ToolWindow +AlwaysOnTop -DPIScale +Hwndh, Skydive Settings
     Gui, SDWin:Color, FFFFFF
@@ -7248,13 +7319,13 @@ SD_Render() {
     DllCall("gdiplus\GdipScaleWorldTransform", "Ptr", g, "Float", z, "Float", z, "Int", 0)
 
     ; panel
-    SD_Box(g, 0, 0, 480, 780, 20, 0xFFFFFFFF, 0xFFE4E4E7)
+    SD_Box(g, 0, 0, 480, 814, 20, 0xFFFFFFFF, 0xFFE4E4E7)
     SD_Text(g, "Settings", 28, 20, 300, 34, 21, 0xFF0A0A0A, true)
     SD_Text(g, "Changes apply when you save", 28, 50, 300, 20, 11, 0xFF71717A)
     if (SD.hover = "close")
         SD_Box(g, 428, 16, 32, 32, 16, 0xFFF2F2F4)
     SD_Text(g, Chr(0x00D7), 428, 16, 32, 32, 18, 0xFF0A0A0A, false, true)
-    for i, y in [84, 298, 462, 710]
+    for i, y in [84, 298, 462, 744]
         SD_Box(g, 28, y, 424, 1, 0.5, 0xFFE2E2E6)
 
     SD_Text(g, "Connection", 28, 92, 300, 24, 11.5, 0xFF71717A, true)
@@ -7311,14 +7382,16 @@ SD_Render() {
     SD_Stepper(g, "max", 180, 642, v.max)
     SD_Text(g, "Debug logging", 28, 680, 250, 24)
     SD_Toggle(g, "debug", 412, 681, v.debug)
+    SD_Text(g, "Visible PowerShell", 28, 712, 250, 24)
+    SD_Toggle(g, "psvis", 412, 713, v.psvis)
 
     ; footer
-    SD_Box(g, 28, 724, 140, 36, 10, SD.hover = "reset" ? 0xFFF4F4F5 : 0xFFFFFFFF, 0xFFE4E4E7)
-    SD_Text(g, "Reset defaults", 28, 724, 140, 36, 12, 0xFF3F3F46, false, true)
-    SD_Box(g, 292, 724, 84, 36, 10, SD.hover = "cancel" ? 0xFFF4F4F5 : 0xFFFFFFFF, 0xFFE4E4E7)
-    SD_Text(g, "Cancel", 292, 724, 84, 36, 12.5, 0xFF18181B, false, true)
-    SD_Box(g, 384, 724, 84, 36, 10, SD.hover = "save" ? 0xFF27272A : 0xFF0A0A0A)
-    SD_Text(g, "Save", 384, 724, 84, 36, 12.5, 0xFFFFFFFF, true, true)
+    SD_Box(g, 28, 758, 140, 36, 10, SD.hover = "reset" ? 0xFFF4F4F5 : 0xFFFFFFFF, 0xFFE4E4E7)
+    SD_Text(g, "Reset defaults", 28, 758, 140, 36, 12, 0xFF3F3F46, false, true)
+    SD_Box(g, 292, 758, 84, 36, 10, SD.hover = "cancel" ? 0xFFF4F4F5 : 0xFFFFFFFF, 0xFFE4E4E7)
+    SD_Text(g, "Cancel", 292, 758, 84, 36, 12.5, 0xFF18181B, false, true)
+    SD_Box(g, 384, 758, 84, 36, 10, SD.hover = "save" ? 0xFF27272A : 0xFF0A0A0A)
+    SD_Text(g, "Save", 384, 758, 84, 36, 12.5, 0xFFFFFFFF, true, true)
 
     Gdip_DeleteGraphics(g)
     wdc := DllCall("GetDC", "Ptr", SD.hwnd, "Ptr")
@@ -7357,7 +7430,7 @@ SD_Hit(x, y) {
         , reasoning: [176,266,212,24], fast: [412,503,40,22], auto: [412,537,40,22], words: [176,570,212,24]
         , depth1: [180,604,40,28], depth2: [268,604,40,28], max1: [180,642,40,28], max2: [268,642,40,28]
         , debug: [412,681,40,22]
-        , reset: [28,724,140,36], cancel: [292,724,84,36], save: [384,724,84,36]}
+        , psvis: [412,713,40,22], reset: [28,758,140,36], cancel: [292,758,84,36], save: [384,758,84,36]}
         if (SD_In(x, y, r*))
             return id
     return ""
@@ -7385,7 +7458,7 @@ SD_Down(wParam, lParam, msg, hwnd) {
         SD.showKey := !SD.showKey
         SendMessage, 0xCC, % (SD.showKey ? 0 : 0x25CF), 0,, % "ahk_id " SD.key.edit
         WinSet, Redraw,, % "ahk_id " SD.key.edit
-    }     else if (id = "fast" || id = "auto" || id = "debug" || (id = "live" && v.frames > 1))
+    }     else if (id = "fast" || id = "auto" || id = "debug" || id = "psvis" || (id = "live" && v.frames > 1))
         v[id] := !v[id]
     else if (id = "depth1" || id = "depth2")
         v.depth := Max(1, Min(40, v.depth + (id = "depth2" ? 1 : -1)))
@@ -7470,7 +7543,7 @@ SD_Reset() {
     v := SD.v
     v.web := false, v.live := true, v.frames := 5, v.fps := 2, v.cap := 3
     v.fast := false, v.auto := true, v.words := 5, v.depth := 12, v.max := 400
-    v.debug := false, v.reasoning := 1
+    v.debug := false, v.reasoning := 1, v.psvis := false
     ControlSetText,, qwen/qwen3.8-27b, % "ahk_id " SD.model.edit
     ControlSetText,, https://api.groq.com/openai/v1, % "ahk_id " SD.base.edit
     SD_Save()
@@ -7487,7 +7560,8 @@ SD_Save() {
     ControlGetText, model,, % "ahk_id " SD.model.edit
     ControlGetText, key,, % "ahk_id " SD.key.edit
     ControlGetText, base,, % "ahk_id " SD.base.edit
-    wasWeb := g_WebViewMode, wasFast := FAST_MODE
+    global g_PsVisible
+    wasWeb := g_WebViewMode, wasFast := FAST_MODE, wasPs := g_PsVisible
     g_WebViewMode := v.web
     needRestart := (wasWeb != g_WebViewMode)   ; Provider change: the ChatGPT session is set up at launch
     if (!v.web) {
@@ -7503,6 +7577,7 @@ SD_Save() {
     g_SetLive := (v.live && v.frames > 1), g_SetFrames := v.frames, g_SetFps := v.fps, g_SetWords := v.words
     g_SetUiaDepth := v.depth, g_SetUiaCap := v.max, g_SetCapIdx := v.cap, g_SetCapPx := v.cap * 200
     g_SetDebug := !!v.debug
+    g_PsVisible := !!v.psvis, psChanged := (wasPs != g_PsVisible)
     effortLevels := ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
     g_SetReasoningEffort := effortLevels[v.reasoning]
     if (!g_SetDebug) {
@@ -7515,11 +7590,11 @@ SD_Save() {
     for name, val in {Mode: v.web ? "Web" : "API", Model: API_MODEL, Key: API_KEY, BaseUrl: API_BASE_URL, Live: g_SetLive
         , MaxFrames: g_SetFrames, Fps: g_SetFps, Fast: FAST_MODE, AutoFlush: g_AutoFlush, Words: g_SetWords
         , UiaDepth: g_SetUiaDepth, UiaCap: g_SetUiaCap, CaptureIndex: g_SetCapIdx
-        , Debug: g_SetDebug, ReasoningEffort: g_SetReasoningEffort}
+        , Debug: g_SetDebug, ReasoningEffort: g_SetReasoningEffort, VisiblePs: g_PsVisible}
         IniWrite, %val%, %g_SetFile%, Settings, %name%
     SD_Close()
-    if (needRestart || fastChanged)
-        Restart_Prompt(needRestart ? "Provider" : "Fast mode")
+    if (needRestart || fastChanged || psChanged)
+        Restart_Prompt(needRestart ? "Provider" : fastChanged ? "Fast mode" : "Visible PowerShell")
     else
         UI_ShowToast("Settings saved", 1500, "idle")
 }
@@ -7689,6 +7764,7 @@ Settings_Load() {
     global g_SetFile, API_KEY, API_MODEL, API_VISION_MODEL, API_BASE_URL, g_WebViewMode, FAST_MODE, g_AutoFlush
     global g_SetFrames, g_SetFps, g_SetLive, g_SetWords, g_SetUiaDepth, g_SetUiaCap, g_SetCapPx, g_SetCapIdx
     global g_SetDebug, g_SetReasoningEffort
+    global g_PsVisible
     Settings_Defaults()
     if (!FileExist(g_SetFile))
         return
@@ -7717,6 +7793,8 @@ Settings_Load() {
     g_SetCapPx := [200, 400, 600, 800, 1000][g_SetCapIdx]
     IniRead, v, %g_SetFile%, Settings, Debug, 0
     g_SetDebug := (v = 1)
+    IniRead, v, %g_SetFile%, Settings, VisiblePs, 0
+    g_PsVisible := (v = 1)
     IniRead, g_SetReasoningEffort, %g_SetFile%, Settings, ReasoningEffort, none
     effortLevels := ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
     effortValid := false
