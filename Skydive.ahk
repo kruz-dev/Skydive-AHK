@@ -1393,6 +1393,7 @@ Board_Live(text) {
     Board_Draw(4, text, w, h, g_LiveX, g_LiveY, 255, false)
     name := Board_Name(4)
     Gui, %name%:Show, x%g_LiveX% y%g_LiveY% w%w% h%h% NA
+    UI_CmdOnTop()
     g_CardOn[4] := true, g_CardExp[4] := 0
     g_CardRect[4] := g_LiveX "|" g_LiveY "|" w "|" h
 }
@@ -1455,6 +1456,7 @@ Board_Reply(text, dur := 5000) {
         Board_Draw(idx, c[2], w, h, x, y, 255, false)
         name := Board_Name(idx)
         Gui, %name%:Show, x%x% y%y% w%w% h%h% NA
+        UI_CmdOnTop()
         g_CardOn[idx] := true, g_CardExp[idx] := (dur > 0) ? A_TickCount + dur : 0
         g_CardRect[idx] := x "|" y "|" w "|" h
     }
@@ -1467,6 +1469,7 @@ Board_Callout(idx, x1, y1, x2, y2, dur, label := "") {
     Board_Draw(idx, label, w, h, x, y, 255, true)
     name := Board_Name(idx)
     Gui, %name%:Show, x%x% y%y% w%w% h%h% NA
+    UI_CmdOnTop()
     g_CardOn[idx] := true, g_CardExp[idx] := (dur > 0) ? A_TickCount + dur : 0
     g_CardRect[idx] := x "|" y "|" w "|" h
 }
@@ -1630,6 +1633,7 @@ UI_ShowToast(text, durationMs := 5500, mode := "") {
     g_ToastTX := tx, g_ToastTY := ty, g_ToastW := w, g_ToastH := h, g_ToastPadR := 0
     UpdateLayeredWindow(hToast, hdc, tx, ty + 10, w, h, 0)
     Gui, Toast:Show, x%tx% y%ty% w%w% h%h% NA
+    UI_CmdOnTop()
     Loop, 7 {
         fi := A_Index / 7.0
         ee := 1 - (1 - fi) ** 3
@@ -1906,8 +1910,10 @@ UI_StreamRender(alpha) {
         UI_ToastPos(w, h, tx, ty)
     }
     g_ToastTX := tx, g_ToastTY := ty, g_ToastW := cw, g_ToastH := h, g_ToastPadR := 26
-    if (!DllCall("IsWindowVisible", "Ptr", hToast))
+    if (!DllCall("IsWindowVisible", "Ptr", hToast)) {
         Gui, Toast:Show, x%tx% y%ty% w%cw% h%h% NA
+    }
+    UI_CmdOnTop()
     UpdateLayeredWindow(hToast, hdc, tx, ty + Round((1 - alpha / 255.0) * 8), cw, h, alpha)
 }
 
@@ -2018,8 +2024,10 @@ UI_RenderThinkingDots() {
         dStart := A_TickCount
     dA := Min(255, Round((A_TickCount - dStart) / 160.0 * 255))
     UpdateLayeredWindow(hToast, hdc, tx, ty + Round((1 - dA / 255.0) * 8), w, h, dA)
-    if (!vis)
+    if (!vis) {
         Gui, Toast:Show, NA
+    }
+    UI_CmdOnTop()
     ; keep the orb in front of the pill (SWP_NOMOVE|NOSIZE|NOACTIVATE, HWND_TOPMOST)
     DllCall("SetWindowPos", "Ptr", hOrb, "Ptr", -1, "Int", 0, "Int", 0, "Int", 0, "Int", 0, "UInt", 0x0013)
 }
@@ -2488,6 +2496,15 @@ UI_CmdFadeStep() {
         Gui, Cmd:Hide
         Gui, CmdBg:Hide
     }
+}
+
+; A toast or card shown while the pill is up lands on top of it: put the pill (then the orb) back in front.
+UI_CmdOnTop() {
+    global hCmdBg, hCmd, hOrb, g_CmdOpen, g_CmdAlpha
+    if (!g_CmdOpen && g_CmdAlpha <= 0)
+        return
+    for i, h in [hCmdBg, hCmd, hOrb]   ; HWND_TOPMOST, NOSIZE|NOMOVE|NOACTIVATE
+        DllCall("SetWindowPos", "Ptr", h, "Ptr", -1, "Int", 0, "Int", 0, "Int", 0, "Int", 0, "UInt", 0x0013)
 }
 
 UI_ToggleCmdBar() {
@@ -4597,7 +4614,7 @@ Api_AskAI(systemRules, userPrompt, imgB64 := "") {
     ua := {}
     ua["role"] := "user"
     ; history keeps the prompt and command output but not the old screen listing (each request carries a fresh one)
-    rxScreen := "s)Screen (elements|CHANGED|UNCHANGED).*?(?=\nPowerShell output:|\nUser Prompt:|$)"
+    rxScreen := "s)Screen (elements|CHANGED|UNCHANGED).*?(?=\nCommand results:|\nUser Prompt:|$)"
     if (g_ScreenThisTurn) {
         for i, h in newHist
             if (h["role"] = "user")
@@ -5268,11 +5285,11 @@ Agent_Run(userGoal) {
                 . "ms paint is open. draw me a box -> DO: drag 750,300 950,300 || drag 950,300 950,500 || drag 950,500 750,500 || drag 750,500 750,300 || drag 850,220 1050,220 || drag 1050,220 1050,420 || drag 1050,420 850,420 || drag 850,420 850,220 || drag 750,300 850,220 || drag 950,300 1050,220 || drag 950,500 1050,420 || drag 750,500 850,420   (the commands run first; you get a result back; only then write DONE:)`n"
                 . "ms paint is open, clear the canvas -> DO: xy <center x,y of the canvas from the screen> || key CTRL+A || key DELETE || RS   (click the canvas first so Paint has focus, then select all and delete)`n"
                 . ((!g_WebViewMode && API_KEY != "") ? "ms paint is open, draw me a square -> DO: RSV   then DO: xy <shape square button x,y from the screenshot> || drag 750,300 850,400 || RS   (the button is found in the screenshot, then one diagonal drag draws the square)`n" : "")
-                . "search cats -> DO: click 12 || sleep 150 || type cats || key {Enter} || RS`n"
+                . "search cats -> DO: click 12 || sleep 150 || type cats || key Enter || RS`n"
                 . "save a note and open it -> DO: ps || open C:\Users\me\note.txt || RS   (plus one code block: Set-Content -Path C:\Users\me\note.txt -Value 'hello')`n"
                 . "free disk space -> DO: ps Get-PSDrive C   then DONE: C: has 120 GB free`n"
                 . "heart icon not listed -> DO: RSV   then DO: click 17 || RS`n"
-                . "close notepad -> DO: focus Notepad || key ALT+F4 || sleep 200 || key {Right} || key {Enter} || RS   (that answers Don't save. Use CTRL+S instead of {Right} if the text looks important)`n"
+                . "close notepad -> DO: focus Notepad || key ALT+F4 || sleep 200 || key {Right} || key Enter || RS   (that answers Don't save. Use CTRL+S instead of {Right} if the text looks important)`n"
                 . ((!g_WebViewMode && API_KEY != "") ? "look at how fast i type -> Go ahead! I will look at how fast you type.`nDO: sleep 3000 || RSV   (that is only the opening: after the live view arrives, reply DONE: with what you saw, e.g. how much text appeared across the frames)`n" : "")
                 . "open notepad and write hello -> DO: open notepad || type hello || RS`n"
                 . "search youtube for lofi -> DO: open https://www.youtube.com/results?search_query=lofi || RS   (a direct URL beats clicking a search box)`n"
@@ -5280,7 +5297,7 @@ Agent_Run(userGoal) {
                 . "what page am i on -> DO: key CTRL+L || sleep 80 || key CTRL+C || sleep 120 || key {Esc} || getclip`n"
                 . "fill the form -> DO: click 4 || type John Smith || key {Tab} || type john@example.com || RS   (Tab moves between fields; do not submit unless asked)`n"
                 . "click Accept at the bottom of the page -> DO: scroll down 10 || inv_click Accept || RS`n"
-                . "your last click changed nothing -> never repeat it: close a blocking popup with key {Esc}, scroll, or use the keyboard (key {Tab}, key {Enter})`n"
+                . "your last click changed nothing -> never repeat it: close a blocking popup with key {Esc}, scroll, or use the keyboard (key {Tab}, key Enter)`n"
                 . "move in a game -> DO: hold w 500 || hold a 500 || RSV`n"
             if (g_PsVisible)
                 rulesText := PsVisible_Rules(rulesText)
@@ -5309,7 +5326,7 @@ Agent_Run(userGoal) {
                 ctxPart .= (cropB64 != "" && g_VisStatic ? "No motion during the last 2 seconds, so only the CURRENT screen is attached (this alone does not mean your actions failed). Its yellow grid labels are REAL screen coordinates: use 'xy <x> <y>' directly. Numbered badges are element ids.`n" : "")
                 ctxPart .= (cropB64 != "" && !g_VisStatic ? "Live view attached: big top frame = CURRENT, small frames = past (1 oldest to 4). Act on CURRENT only. Its yellow grid labels are REAL screen coordinates: read x,y off them and use 'xy <x> <y>' directly (never raw image pixel positions). Numbered badges are element ids.`n" : "")
                 ctxPart .= (cropB64 != "" ? "The cloud orb, dark cards and typing pill are your own UI: ignore them.`n" : "")
-                ctxPart .= (g_PsOut != "" ? "PowerShell output:`n" . g_PsOut . "`n" : "")
+                ctxPart .= (g_PsOut != "" ? "Command results:`n" . g_PsOut . "`n" : "")
             if (g_VisRetryNote != "") {
                 ctxPart .= g_VisRetryNote . "`n"
                 g_VisRetryNote := ""
@@ -5331,6 +5348,8 @@ Agent_Run(userGoal) {
         }
         if (FAST_MODE && sendRules)
             sysPrompt := FastRules(sysPrompt)
+        if (g_PsVisible)
+            sysPrompt := Visible_Rules(sysPrompt)
         sysPrompt .= " [ref " . A_TickCount . "]"
         payloadBytes := StrPut(sysPrompt, "UTF-8") - 1
         g_LastBytes := payloadBytes
@@ -5344,7 +5363,12 @@ Agent_Run(userGoal) {
             if (g_LastDoChain = "" && RegExMatch(Trim(userGoal), "i)^(hi|hii+|hello|hey|yo|sup|thanks|thank you|good (morning|afternoon|evening|night))( there| skydive| bro)?[\s!.?]*$"))
                 rawJson := Api_AskAI("You are Skydive, a friendly desktop assistant. Reply to the user in one short sentence. Plain text only. Never output DO or DONE.", userGoal)
             else
-                rawJson := wantScreen ? Api_AskAI(FAST_MODE ? FastRules(rulesText) : rulesText, ctxPart, cropB64) : Api_AskAI("", sysPrompt)
+            {
+                apiRules := FAST_MODE ? FastRules(rulesText) : rulesText
+                if (g_PsVisible)
+                    apiRules := Visible_Rules(apiRules)
+                rawJson := wantScreen ? Api_AskAI(apiRules, ctxPart, cropB64) : Api_AskAI("", sysPrompt)
+            }
         }
         else
             rawJson := WebView_AskAI(sysPrompt, "")
@@ -5486,7 +5510,7 @@ Agent_Run(userGoal) {
                         sawScreen := true   ; the result is only on screen
                     Cursor_Retake()
                     Agent_ExecDoCmd(stepCmd)
-                    if (InStr(g_PsOut, "PS> failed:"))
+                    if (InStr(g_PsOut, "Action failed:"))
                         wantRead := true   ; let the model see the error
                 }
                 Cursor_Release()
@@ -5498,7 +5522,7 @@ Agent_Run(userGoal) {
                     cleanMsg := Trim(RegExReplace(cleanMsg, "i)\b(powershell|pwsh|ps1)\b", ""), " `t`r`n")
                 if (doneNote != "")
                     cleanMsg := doneNote
-                if (plainDone && !InStr(g_PsOut, "PS> failed:"))
+                if (plainDone && !InStr(g_PsOut, "Action failed:"))
                     wantRead := false, waitUser := false
                 if (waitUser) {
                     g_AgentState := "idle"
@@ -5914,6 +5938,45 @@ Agent_RunPSVisible(psCmd) {
     Agent_Sleep(1000)
 }
 
+; Visible mode: open like a person does. App names go through Start search; paths, URLs and arguments through Win+R.
+Agent_OpenVisible(target) {
+    useStart := RegExMatch(target, "^[\w +-]+$")
+    if (useStart)
+        Send, {LWin}
+    else
+        Send, #r
+    ok := false
+    Loop, 40 {
+        Sleep, 50
+        WinGet, exe, ProcessName, A
+        WinGetClass, cls, A
+        if (useStart ? RegExMatch(exe, "i)^(SearchHost|SearchApp|StartMenuExperienceHost)\.exe$") : cls = "#32770") {
+            ok := true
+            break
+        }
+    }
+    if (!ok) {
+        Agent_Fail((useStart ? "Start menu" : "Run dialog") . " did not appear, nothing typed")
+        return false
+    }
+    Sleep, 300
+    SendRaw, %target%
+    Sleep, % useStart ? 700 : 200   ; let the search results settle
+    Send, {Enter}
+    Sleep, 400
+    return true
+}
+
+; Visible Execution: the AI launches things itself with keys, so no rule or example may show "open".
+Visible_Rules(t) {
+    if (!InStr(t, "DO:"))
+        return t
+    t := StrReplace(t, "open <app_or_url>, focus", "focus")
+    t := RegExReplace(t, "(DO: |\|\| )open (?!<)([^\s|]*[:\\./][^\s|]*)", "$1key WIN+R || type $2 || key Enter")
+    t := RegExReplace(t, "(DO: |\|\| )open ([^\s|]+)", "$1key WIN || type $2 || key Enter")
+    return t . "`nVISIBLE EXECUTION (OVERRIDE): never write the open command. Launch like a person: apps with key WIN || type <name> || key Enter; websites, files and settings pages with key WIN+R || type <address> || key Enter. These steps already wait for each window, so add no sleep.`n"
+}
+
 ; Rewrites the ps instructions and examples for visible mode (API and webview).
 PsVisible_Rules(t) {
     t := RegExReplace(t, "`am)^ps <one-liner>.*$", "ps <one-liner>  (bare, not quoted). Types the command into a VISIBLE PowerShell window and presses Enter. Output is NOT returned as text: end the chain with RS and read it on the screen. If it is still running, use DO: sleep 3000 || RS. ps ALONE pastes the ONE fenced code block in your reply (long or multi-line code, writing files with @' ... '@ here-strings).")
@@ -6052,7 +6115,7 @@ Agent_Invisible(verb, spec) {
     if (g_Abort)
         return
     if (!IsObject(best)) {
-        g_PsOut .= "PS> failed: no target matching '" . spec . "'`n"
+        g_PsOut .= "Action failed: no target matching '" . spec . "'`n"
         return
     }
     x := best.x, y := best.y
@@ -6067,6 +6130,13 @@ Agent_Invisible(verb, spec) {
     g_MoveOmega := 34
 }
 
+; True while the Start menu / search or the Run dialog has focus.
+Agent_InLauncher() {
+    WinGet, exe, ProcessName, A
+    WinGetClass, cls, A
+    return RegExMatch(exe, "i)^(SearchHost|SearchApp|StartMenuExperienceHost)\.exe$") || (cls = "#32770" && exe = "explorer.exe")
+}
+
 Agent_ExecDoCmd(cmdStr) {
     global g_Running
     if (!RegExMatch(cmdStr, "i)^(click|dclick|rclick|mclick|xy|dxy|rxy|drag|hover|scroll|hscroll)\b")) {
@@ -6077,7 +6147,7 @@ Agent_ExecDoCmd(cmdStr) {
 }
 
 Agent_ExecDoCmdInner(cmdStr) {
-    global g_UIA_Map, g_Abort, g_ExpMouseX, g_ExpMouseY, g_PsOut, g_PsBlock, g_TargetHwnd, hOrb, hToast, hCmd, hCmdBg, g_PsVisible
+    global g_UIA_Map, g_Abort, g_ExpMouseX, g_ExpMouseY, g_PsOut, g_PsBlock, g_TargetHwnd, hOrb, hToast, hCmd, hCmdBg, g_PsVisible, g_FocusGraceUntil
     if (g_Abort)
         return
     if (RegExMatch(cmdStr, "i)^inv_(click|dclick|rclick|hover)\s+(.+)$", iv)) {
@@ -6244,6 +6314,8 @@ Agent_ExecDoCmdInner(cmdStr) {
         keys := RegExReplace(keys, "i)\{ShiftDown\}\s*(\{[^}]+\})\s*\{ShiftUp\}", "+$1")
         if (keys = "" && m1 = "enter")
             keys := "enter"
+        if (keys = "" && g_PsVisible && Agent_InLauncher())
+            keys := "enter"   ; a bare "key" in Start or Run can only mean launch
         keys := Agent_NormalizeKeys(keys)
         if (keys = "") {
             Agent_Fail("unrecognized key, nothing pressed: " . cmdStr)
@@ -6256,18 +6328,37 @@ Agent_ExecDoCmdInner(cmdStr) {
             WinWaitActive, ahk_id %g_TargetHwnd%,, 0.5
         }
         SetKeyDelay, 15, 25   ; brief down/up hold so apps and games that poll key state register the press
+        opener := g_PsVisible && (keys = "{LWin}" || keys = "#{r}")
+        launch := g_PsVisible && keys = "{Enter}" && Agent_InLauncher()
+        if (opener || launch)
+            g_FocusGraceUntil := A_TickCount + 5000
+        prevWin := WinExist("A")
         Send, %keys%
         Sleep, 50
+        t0 := A_TickCount
+        while ((opener || launch) && !g_Abort && A_TickCount - t0 < 4000) {
+            act := WinExist("A")
+            inLauncher := Agent_InLauncher()
+            if (act && act != prevWin && !Skydive_IsOwn(act) && (opener ? inLauncher : !inLauncher)) {
+                g_TargetHwnd := act
+                Sleep, 300   ; let it take keyboard input
+                break
+            }
+            Sleep, 50
+        }
     } else if (RegExMatch(cmdStr, "i)^open\s+(.+)", m)) {
         target := Trim(m1)
         g_FocusGraceUntil := A_TickCount + 5000
         prevWin := WinExist("A"), opened := true
-        try
-            Run, %target%
-        catch {
-            opened := false
-            Agent_Fail("could not open " . target)
-        }
+        if (g_PsVisible)
+            opened := Agent_OpenVisible(target)
+        else
+            try
+                Run, %target%
+            catch {
+                opened := false
+                Agent_Fail("could not open " . target)
+            }
         ; wait (max 4s) for the new window, so later steps in the same chain land in it
         t0 := A_TickCount
         while (opened && !g_Abort && A_TickCount - t0 < 4000) {
@@ -6363,7 +6454,7 @@ Agent_ExecDoCmdInner(cmdStr) {
 ; failures go back to the model with the next screen
 Agent_Fail(msg) {
     global g_PsOut
-    g_PsOut .= "PS> failed: " . msg . "`n"
+    g_PsOut .= "Action failed: " . msg . "`n"
 }
 
 ; returns Send syntax, or "" if any part is not a real key (never guesses Enter)
@@ -7382,7 +7473,7 @@ SD_Render() {
     SD_Stepper(g, "max", 180, 642, v.max)
     SD_Text(g, "Debug logging", 28, 680, 250, 24)
     SD_Toggle(g, "debug", 412, 681, v.debug)
-    SD_Text(g, "Visible PowerShell", 28, 712, 250, 24)
+    SD_Text(g, "Visible Execution", 28, 712, 250, 24)
     SD_Toggle(g, "psvis", 412, 713, v.psvis)
 
     ; footer
@@ -7594,7 +7685,7 @@ SD_Save() {
         IniWrite, %val%, %g_SetFile%, Settings, %name%
     SD_Close()
     if (needRestart || fastChanged || psChanged)
-        Restart_Prompt(needRestart ? "Provider" : fastChanged ? "Fast mode" : "Visible PowerShell")
+        Restart_Prompt(needRestart ? "Provider" : fastChanged ? "Fast mode" : "Visible Execution")
     else
         UI_ShowToast("Settings saved", 1500, "idle")
 }
